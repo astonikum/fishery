@@ -205,11 +205,25 @@ static void check_menu(void)
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             int i = y * W + x;
-            if (x >= 19 || y >= 9) assert(full[i] == stripes[i]);
-            else if (x == 18 || y == 8) assert(stripes[i] == stripes[18] && stripes[i] != 0);
-            else if (x == 0 || y == 0 || x == 17 || y == 7) assert(stripes[i] == 0);
+            if (x >= 38 || y >= 18) assert(full[i] == stripes[i]);
+            else if (x >= 36 || y >= 16) assert(stripes[i] == stripes[36] && stripes[i] != 0);
+            else if (x < 2 || y < 2 || x >= 34 || y >= 14) assert(stripes[i] == 0);
         }
     }
+
+    ui.online = true;
+    fish_ui_render(&ui, &tank, W, H, 0, H, time, time, 100, "0.5.0", full);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            if (x < 38 || x >= 64 || y >= 18) assert(full[y * W + x] == stripes[y * W + x]);
+            if (x < 64 && y < 18) assert(full[y * W + x] == full[(y & ~1) * W + (x & ~1)]);
+        }
+    assert(full[2 * W + 50] == 0xef7d && full[12 * W + 50] == 0xef7d);
+    fish_ui_render(&ui, &tank, W, H, 0, H, time, time, -1, "0.5.0", stripes);
+    for (int y = 0; y < 18; ++y)
+        assert(!memcmp(full + y * W + 38, stripes + y * W, 26 * sizeof(*full)));
+    assert(fish_sand_height(64) == 6 && fish_sand_height(240) == 10);
+    ui.online = false;
 
     fish_ui_key(&ui, &tank, FISH_HOLD, time);
     assert(ui.screen == FISH_HOME);

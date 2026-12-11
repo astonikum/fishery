@@ -6,7 +6,12 @@ final class Serial: ObservableObject {
     @Published private(set) var connected = false
     @Published private(set) var log: [String] = []
     @Published private(set) var receivedText = ""
+    @Published private(set) var terminalText = ""
+    @Published private(set) var guestProtocolReady = false
     @Published private(set) var deviceReport: DeviceReport?
+    @Published private(set) var boardConfiguration: BoardConfigurationReport?
+    @Published private(set) var wifiNetworks: [BoardWiFiNetwork]?
+    @Published private(set) var settingsError: String?
     @Published var baudRate = 115200
 
     struct DeviceReport {
@@ -15,6 +20,10 @@ final class Serial: ObservableObject {
     }
 
     private var receivedBytes = Data()
+    private var terminalBytes = Data()
+    private var fullTerminalBytes = Data()
+    var fullTerminalText: String { String(decoding: fullTerminalBytes, as: UTF8.self) }
+    var supportsSnapshot: Bool { guestSend == nil || guestProtocolReady }
     private static let receiveHistory = 256 * 1024
     @Published private(set) var info = ""
     @Published private(set) var radioAddress: String?
@@ -38,12 +47,47 @@ final class Serial: ObservableObject {
         self.guestSend = guestSend
     }
 
+    private var networkTask: Task<Void, Never>?
+
+    // QEMU has no Wi-Fi station. Only guests advertising this capability
+    // receive the Mac's connectivity state, and only when it changes.
+    private func monitorGuestNetwork() {
+        guard guestSend != nil, networkTask == nil else { return }
+        networkTask = Task { @MainActor [weak self] in
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            var last = false
+            while !Task.isCancelled, self?.connected == true {
+                var request = URLRequest(url: URL(string: "https://connectivitycheck.gstatic.com/generate_204")!,
+                                         cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+                request.httpShouldHandleCookies = false
+                let result = try? await session.data(for: request)
+                guard !Task.isCancelled else { return }
+                let response = result?.1 as? HTTPURLResponse
+                let online = response?.statusCode == 204 && response?.url == request.url
+                if last != online {
+                    self?.send(online ? "HOST_NETWORK 1" : "HOST_NETWORK 0")
+                    last = online
+                }
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
+    }
+
+    func guestStarted() {
+        connected = true
+        append("QEMU started. Serial connected.")
+    }
+
     func guestStopped() {
         if draft == snapshot { draft = "" }
         disconnect()
     }
 
-    func receiveGuest(_ bytes: Data) { ingest(bytes) }
+    func receiveGuest(_ bytes: Data) {
+        if connected { ingest(bytes) }
+        else { capture(bytes) }
+    }
 
     private var port: Int32 = -1
     private var reader: DispatchSourceRead?
@@ -52,7 +96,16 @@ final class Serial: ObservableObject {
     private var discarding = false
     private var output = Data()
     private var intended: String?
+    private enum SettingsRequest {
+        case configuration(thenWiFi: Bool), wifiList, configurationWrite, wifiWrite, reboot
+    }
+    private var settingsRequest: SettingsRequest?
+    private var expectedNetworks: Int?
+    private var networkEntries: [BoardWiFiNetwork] = []
     private var timer: Timer?
+    weak var simulatedPeer: Serial?
+    private var supportsPortalRange = false
+    private var lastPortalRange: Range<Int>?
     private var portalCommand: String?
     private var portalConfirmed = false
     private var nextPortalRequest: TimeInterval = 0
@@ -65,7 +118,7 @@ final class Serial: ObservableObject {
     }
 
     func connect(_ path: String) {
-        guard virtual == nil, !flashing else { return }
+        guard virtual == nil, guestSend == nil, !flashing else { return }
         disconnect()
         let fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard fd >= 0 else { fail("Couldn't open port"); return }
@@ -105,9 +158,16 @@ final class Serial: ObservableObject {
         if port >= 0 { close(port) }
         port = -1
         connected = false
+        networkTask?.cancel()
+        networkTask = nil
+        guestProtocolReady = false
         info = ""
         radioAddress = nil
+        supportsPortalRange = false
         deviceReport = nil
+        boardConfiguration = nil
+        wifiNetworks = nil
+        settingsError = nil
         portalCommand = nil
         portalConfirmed = false
         nextPortalRequest = 0
@@ -119,15 +179,128 @@ final class Serial: ObservableObject {
         finish()
     }
 
+    func detachDevice() {
+        if portalCommand != nil {
+            updatePortal(nil)
+            if port >= 0 && !output.isEmpty { flush() }
+        }
+        disconnect()
+    }
+
     func readSnapshot(preserveDraft: Bool = false) {
-        guard connected, !pending else { return }
+        guard connected, supportsSnapshot, !pending else { return }
         if preserveDraft && !draft.isEmpty && draft != snapshot { return }
         if !preserveDraft { snapshot = nil }
         wait()
         send("GET")
     }
 
-    func updatePortal(_ command: String?) {
+    func readBoardSettings() {
+        requestSettings(.configuration(thenWiFi: true), "CONFIG")
+    }
+
+    func writeBoardSettings(_ configuration: BoardConfiguration, baseline: BoardConfiguration) {
+        requestSettings(.configurationWrite, "CONFIG PUT \(baseline.hex) \(configuration.hex)")
+    }
+
+    func saveNetwork(ssid: String, password: String, replacing position: Int? = nil) {
+        let action = position.map { "CHANGE \($0)" } ?? "ADD"
+        requestSettings(.wifiWrite, "WIFI \(action) \(ssid)|\(password)")
+    }
+
+    func removeNetwork(at position: Int) {
+        requestSettings(.wifiWrite, "WIFI DEL \(position)")
+    }
+
+    func moveNetwork(from position: Int, to destination: Int) {
+        requestSettings(.wifiWrite, "WIFI MOVE \(position) \(destination)")
+    }
+
+    func restartBoardSettings() {
+        requestSettings(.reboot, "CONFIG REBOOT")
+    }
+
+    private func requestSettings(_ request: SettingsRequest, _ command: String) {
+        guard connected, supportsSnapshot, !pending, !flashing else { return }
+        guard command.utf8.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
+            settingsError = "Settings cannot contain control characters."
+            return
+        }
+        settingsError = nil
+        settingsRequest = request
+        expectedNetworks = nil
+        networkEntries = []
+        wait()
+        send(command)
+    }
+
+    private func receiveSettings(_ line: String, request: SettingsRequest) {
+        switch request {
+        case .configuration(let thenWiFi) where line.hasPrefix("CONFIG "):
+            guard let report = BoardConfigurationReport(line: line) else {
+                settingsError = "This firmware does not support editing settings from the app. Update the firmware."
+                finish()
+                return
+            }
+            boardConfiguration = report
+            if thenWiFi {
+                finish()
+                requestSettings(.wifiList, "WIFI READ")
+            } else {
+                finish()
+                send("DEVICE")
+            }
+        case .wifiList where line.hasPrefix("WIFI READ "):
+            guard let count = Int(line.dropFirst(10)), (0...4).contains(count) else {
+                settingsError = "The device returned an invalid Wi-Fi list."
+                finish()
+                return
+            }
+            expectedNetworks = count
+            networkEntries = []
+            if count == 0 {
+                wifiNetworks = []
+                finish()
+            }
+        case .wifiList where line.hasPrefix("WIFI SAVED ") && expectedNetworks != nil:
+            let fields = line.split(separator: " ")
+            guard fields.count == 5, Int(fields[2]) == networkEntries.count + 1,
+                  let entry = BoardWiFiNetwork(encodedSSID: fields[3], encodedPassword: fields[4]) else {
+                settingsError = "The device returned an invalid Wi-Fi entry."
+                finish()
+                return
+            }
+            networkEntries.append(entry)
+            if networkEntries.count == expectedNetworks {
+                wifiNetworks = networkEntries
+                finish()
+                send("DEVICE")
+            }
+        case .configurationWrite where line == "OK CONFIG REBOOT REQUIRED":
+            finish()
+            requestSettings(.configuration(thenWiFi: false), "CONFIG")
+        case .wifiWrite where line == "OK WIFI":
+            finish()
+            requestSettings(.wifiList, "WIFI READ")
+        case .reboot where line == "OK REBOOT":
+            finish()
+        default:
+            if line.hasPrefix("ERR ") {
+                settingsError = switch line {
+                case "ERR COMMAND": "This firmware does not support the settings command. Update the firmware."
+                case "ERR STALE": "The stored settings changed. Read them again before saving."
+                case "ERR CONFIG": "The device rejected the configuration. Check GPIO conflicts and supported values."
+                case "ERR WIFI FULL": "The Wi-Fi list already contains four networks."
+                case "ERR WIFI DUPLICATE": "That Wi-Fi network is already on the list."
+                case "ERR BUSY": "The device is busy. Close the portal or wait for the update to finish."
+                default: "The device returned \(line)."
+                }
+                finish()
+            }
+        }
+    }
+
+    func updatePortal(_ command: String?, range: Range<Int>? = nil) {
         guard virtual == nil, connected else { return }
         if command != portalCommand {
             send("RADIO_UNLINK")
@@ -139,6 +312,12 @@ final class Serial: ObservableObject {
         if let command, !portalConfirmed, now >= nextPortalRequest {
             nextPortalRequest = now + 1
             send(command)
+        }
+        if !portalConfirmed {
+            lastPortalRange = nil
+        } else if supportsPortalRange, let range, range != lastPortalRange {
+            send("PORTAL_RANGE \(range.lowerBound) \(range.upperBound)")
+            lastPortalRange = range
         }
         if portalSnapshotNeeded, !pending, draft.isEmpty || draft == snapshot {
             portalSnapshotNeeded = false
@@ -154,10 +333,9 @@ final class Serial: ObservableObject {
     }
 
     func upload(panel: Int, to path: String) {
-        guard (0..<3).contains(panel), !flashing else { return }
-        let buildRoot = Bundle.main.bundleURL.deletingLastPathComponent()
-        let profile = [240, 135, 172][panel]
-        let firmware = buildRoot.appendingPathComponent("firmware-\(profile)")
+        guard !flashing, let firmware = FirmwareImage.localBuildDirectory(panel: panel) else { return }
+        let buildRoot = FirmwareImage.buildRoot
+        let profile = firmware.lastPathComponent.dropFirst("firmware-".count)
         guard FileManager.default.fileExists(atPath: firmware.appendingPathComponent("flash_args").path) else {
             append("Build this profile with scripts/build-firmware.sh \(profile)")
             return
@@ -232,13 +410,20 @@ final class Serial: ObservableObject {
     private func wait() {
         pending = true
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
-            self?.append("No response to the flash command. Serial is still open.")
-            self?.snapshot = nil
-            self?.finish()
+            guard let self else { return }
+            if self.settingsRequest != nil {
+                self.settingsError = "No response to the settings command. Serial is still open."
+                self.append(self.settingsError ?? "")
+            } else {
+                self.append("No response to the flash command. Serial is still open.")
+                self.snapshot = nil
+            }
+            self.finish()
         }
     }
 
     private func finish() {
+        settingsRequest = nil
         intended = nil
         pending = false
         timer?.invalidate()
@@ -246,11 +431,11 @@ final class Serial: ObservableObject {
     }
 
     func sendCommand(_ line: String) {
-        let line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let line = line.hasPrefix("WIFI ") ? line : line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard connected, !pending, !line.isEmpty,
               line.utf8.count <= 2 * Int(FISH_SNAPSHOT_CAP) + 4,
-              line.utf8.allSatisfy({ (32...126).contains($0) }) else { return }
-        if line == "GET" {
+              line.utf8.allSatisfy({ $0 >= 32 && $0 != 127 }) else { return }
+        if line == "GET" && supportsSnapshot {
             readSnapshot()
         } else if line.hasPrefix("PUT ") && virtual != nil {
             send(line)
@@ -262,13 +447,18 @@ final class Serial: ObservableObject {
 
     private func send(_ line: String) {
         guard connected else { return }
-        if line.hasPrefix("WIFI ") {
-            append("› WIFI [credentials]")
-        } else if line.hasPrefix("RADIO_LINK ") {
-            append("› RADIO_LINK [peer and key]")
+        let redacted: String
+        if line.hasPrefix("WIFI "), let separator = line.firstIndex(of: "|") {
+            redacted = String(line[...separator]) + "[password hidden]"
+        } else if line.hasPrefix("RADIO_LINK "), let separator = line.lastIndex(of: " ") {
+            redacted = String(line[...separator]) + "[key hidden]"
         } else {
-            append("› " + (line.hasPrefix("PUT ") ? "PUT [collection]" : line))
+            redacted = line
         }
+        let separator = terminalBytes.isEmpty || terminalBytes.last == 10 ? "" : "\n"
+        captureTerminal(Data((separator + "› " + redacted + "\n").utf8),
+                        complete: Data((separator + "› " + line + "\n").utf8))
+        append("› " + (line.hasPrefix("PUT ") ? "PUT [collection]" : redacted))
         if let virtual {
             let response = virtual(line)
             capture(Data((response + "\n").utf8))
@@ -339,7 +529,10 @@ final class Serial: ObservableObject {
 
     func clearReceived() {
         receivedBytes.removeAll(keepingCapacity: true)
+        terminalBytes.removeAll(keepingCapacity: true)
+        fullTerminalBytes.removeAll(keepingCapacity: true)
         receivedText = ""
+        terminalText = ""
     }
 
     private func capture(_ bytes: Data) {
@@ -347,12 +540,30 @@ final class Serial: ObservableObject {
         let excess = receivedBytes.count - Self.receiveHistory
         if excess > 0 { receivedBytes.removeFirst(excess) }
         receivedText = String(decoding: receivedBytes, as: UTF8.self)
+        captureTerminal(bytes, complete: bytes)
+    }
+
+    private func captureTerminal(_ bytes: Data, complete: Data) {
+        terminalBytes.append(bytes)
+        fullTerminalBytes.append(complete)
+        if terminalBytes.count > Self.receiveHistory {
+            terminalBytes.removeFirst(terminalBytes.count - Self.receiveHistory)
+        }
+        if fullTerminalBytes.count > Self.receiveHistory {
+            fullTerminalBytes.removeFirst(fullTerminalBytes.count - Self.receiveHistory)
+        }
+        terminalText = String(decoding: terminalBytes, as: UTF8.self)
     }
 
     private func receive(_ line: String) {
         guard !line.isEmpty else { return }
         let decoded = Collection.decode(line)
-        append(decoded.map { "‹ Fish read: \($0.count)" } ?? "‹ " + line)
+        if line.hasPrefix("WIFI SAVED ") {
+            let publicFields = line.split(separator: " ").prefix(4).joined(separator: " ")
+            append("‹ " + publicFields + " [password hidden]")
+        } else {
+            append(decoded.map { "‹ Fish read: \($0.count)" } ?? "‹ " + line)
+        }
         if line.hasPrefix("INFO ") { info = String(line.dropFirst(5)) }
         if line.hasPrefix("DEVICE ") {
             let fields = line.split(separator: " ")
@@ -363,35 +574,59 @@ final class Serial: ObservableObject {
                                             uuid: String(fields[2].dropFirst(5)), used: used, free: free)
             }
         }
+        if line == "CAP HOST_NETWORK" { monitorGuestNetwork() }
+        if line == "CAP PORTAL_RANGE" { supportsPortalRange = true }
         if line.hasPrefix("RADIO ") {
             let address = String(line.dropFirst(6))
             radioAddress = address.utf8.count == 12 && address.utf8.allSatisfy {
                 (48...57).contains($0) || (97...102).contains($0)
             } ? address : nil
         }
+        // QEMU's simulated radio emits a 35-byte RadioPacket. The firmware
+        // handles persistence, acknowledgments, duplicate detection and retries.
+        if guestSend != nil, portalConfirmed, line.hasPrefix("AIR TX "),
+           let peer = simulatedPeer, peer.simulatedPeer === self, peer.portalConfirmed {
+            let packet = line.dropFirst(7)
+            if packet.utf8.count == 70, packet.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+                peer.send("AIR RX " + packet)
+            }
+        }
         if line == "PORTAL LINKED" { portalConfirmed = true }
-        if line == "PORTAL CLOSED" || line.hasPrefix("PORTAL ERROR") { portalConfirmed = false }
-        if line == "PORTAL CHANGED" { portalSnapshotNeeded = true }
+        if line == "PORTAL CLOSED" || line.hasPrefix("PORTAL ERROR") {
+            portalConfirmed = false
+            lastPortalRange = nil
+        }
+        if line == "PORTAL CHANGED" || (guestSend != nil && line == "FLASH CHANGED") { portalSnapshotNeeded = true }
         if line == "READY FISHERY/1" {
+            networkTask?.cancel()
+            networkTask = nil
+            boardConfiguration = nil
+            wifiNetworks = nil
+            settingsError = nil
             if guestSend != nil {
                 if draft == snapshot { draft = "" }
-                connected = true
+                guestProtocolReady = true
             }
             snapshot = nil
             radioAddress = nil
+            supportsPortalRange = false
+            lastPortalRange = nil
             portalCommand = nil
             portalConfirmed = false
             nextPortalRequest = 0
             finish()
             send("INFO")
-            if guestSend == nil { send("RADIO") }
+            send("RADIO")
             send("DEVICE")
             if guestSend != nil {
                 readSnapshot(preserveDraft: true)
             } else {
                 portalSnapshotNeeded = true
             }
+        } else if let settingsRequest {
+            receiveSettings(line, request: settingsRequest)
         } else if guestSend != nil && (line == "FLASH CHANGED" || line == "PORTAL CHANGED") {
+            if !pending { portalSnapshotNeeded = false }
             readSnapshot(preserveDraft: true)
         } else if pending {
             if decoded != nil && intended == nil {

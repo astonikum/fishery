@@ -1,5 +1,7 @@
 #include "aquarium.h"
 #include "update.h"
+#include "settings.h"
+#include "esp_system.h"
 #include "radio.h"
 #include "bootloader_random.h"
 #include "esp_app_desc.h"
@@ -22,6 +24,7 @@
 #endif
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Board configuration. Build flags can override the panel and battery switches.
@@ -31,47 +34,39 @@
 #ifndef FISH_BATTERY
 #define FISH_BATTERY 0               // 1 enables the battery badge and ADC on real hardware.
 #endif
-#define FISH_INITIAL_LANGUAGE FISH_EN  // Used until a language is saved in NVS.
-
-// SPI display wiring and timing. Set backlight GPIO to -1 when controlled externally.
-enum { PIN_SCLK = 18, PIN_MOSI = 23, PIN_CS = 5, PIN_DC = 16, PIN_RST = 17,
-       PIN_BL = 21, LCD_BL_ON = 1, LCD_INVERT = 1, LCD_SPI_HOST = SPI2_HOST,
-       LCD_SPI_HZ = 24000000, LCD_BAND_ROWS = 16, LCD_TIMEOUT_MS = 500 };
-#define LCD_COLOR_ORDER LCD_RGB_ELEMENT_ORDER_RGB  // Select BGR if the module swaps red and blue.
-// Set an offset or orientation to override the panel profile. -1 keeps its default.
-enum { LCD_X_GAP = -1, LCD_Y_GAP = -1, LCD_SWAP_XY = -1, LCD_MIRROR_X = -1, LCD_MIRROR_Y = -1 };
-
-// Connect these active-low buttons to ground. Use -1 for an unused input.
-enum { PIN_LEFT = 25, PIN_OK = 26, PIN_RIGHT = 27,
+enum { LCD_SPI_HOST = SPI2_HOST, LCD_BAND_ROWS = 16, LCD_TIMEOUT_MS = 500,
        KEY_DEBOUNCE_MS = 25, KEY_HOLD_MS = 550, FRAME_DELAY_MS = 10,
        SERIAL_BAUD = 115200, SERIAL_RX_BYTES = 4096 };
 
-// 1S Li-ion estimate. Never wire the cell directly to an ADC pin.
-// Set the actual resistor values and empty/full cell voltages for your board.
-// Default input: GPIO34 / ADC1_CH6 with a 1:1 divider. For QEMU, use a fixed sample.
-#if FISH_BATTERY && !defined(FISH_QEMU)
+#ifndef FISH_QEMU
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
-enum { BATTERY_ADC_CHANNEL = ADC_CHANNEL_6, BATTERY_DIVIDER_HIGH_OHM = 47000,
-       BATTERY_DIVIDER_LOW_OHM = 47000, BATTERY_EMPTY_MV = 3300, BATTERY_FULL_MV = 4200,
-       BATTERY_SAMPLE_MS = 1000, BATTERY_SAMPLES = 8, BATTERY_DEFAULT_VREF_MV = 1100 };
-#endif
-#ifndef BATTERY_QEMU_PERCENT
-#define BATTERY_QEMU_PERCENT FISH_VIRTUAL_BATTERY_PERCENT  // Simulated charge, independent of the physical ADC.
+enum { BATTERY_DIVIDER_HIGH_OHM = 47000, BATTERY_DIVIDER_LOW_OHM = 47000,
+       BATTERY_EMPTY_MV = 3300, BATTERY_FULL_MV = 4200,
+       BATTERY_SAMPLE_MS = 1000, BATTERY_SAMPLES = 8, BATTERY_DEFAULT_VREF_MV = 1100,
+       BATTERY_SAVE_MINUTES = 30, BATTERY_SAVE_DELTA = 5 };
 #endif
 
 static const char *tag = "fishery";
 static Tank tank;
 static nvs_handle_t flash;
-static bool storage_ready;
+static bool flash_open, storage_ready, config_ready, networks_ready;
+static DeviceConfig active_config, saved_config;
+static SavedNetworks saved_networks;
+static uint8_t last_battery = 255;
 static FishUI ui;
 static int battery_percent = -1;
 static int64_t playback_origin;
 static FishPassage passage;
 static FishArrival arrivals[FISH_MAX];
 static int link_side, link_percent;
+static int portal_top, portal_bottom = 1000; // thousandths of the display height
 static bool exported;
+// Once the peer has saved the fish, only the trailing animation remains locally.
+static bool showing_tail;
+static Tank departing_tank;
+static FishArrival departing_arrivals[FISH_MAX];
 static bool radio_linked;
 static uint8_t radio_peer[RADIO_MAC];
 static int64_t next_radio_send;
@@ -133,6 +128,7 @@ static esp_err_t load(void)
     if (error != ESP_OK) return error;
     error = nvs_open_from_partition("fishery", "aquarium", NVS_READWRITE, &flash);
     if (error != ESP_OK) return error;
+    flash_open = true;
     size_t size = sizeof(saved_blob);
     error = nvs_get_blob(flash, "snapshot", saved_blob, &size);
     if (error == ESP_ERR_NVS_NOT_FOUND) {
@@ -182,6 +178,34 @@ static esp_err_t read_device_id(char uuid[37])
     return ESP_OK;
 }
 
+static void load_config(void)
+{
+#ifdef FISH_QEMU
+    const bool simulated = true;
+#else
+    const bool simulated = false;
+#endif
+    saved_config = config_defaults(FISH_PANEL, FISH_BATTERY, simulated);
+#ifdef BATTERY_QEMU_PERCENT
+    if (simulated) saved_config.battery_value = BATTERY_QEMU_PERCENT;
+#endif
+    if (flash_open) {
+        esp_err_t error = config_load(flash, &saved_config);
+        if (error == ESP_ERR_NVS_NOT_FOUND) {
+            uint8_t language = FISH_EN;
+            if (nvs_get_u8(flash, "language", &language) == ESP_OK && language == FISH_RU)
+                saved_config.flags |= CFG_LANG_RU;
+            error = config_save(flash, &saved_config);
+        }
+        config_ready = error == ESP_OK;
+        if (!config_ready) ESP_LOGW(tag, "Using board defaults: %s", esp_err_to_name(error));
+        networks_ready = networks_load(flash, &saved_networks) == ESP_OK;
+        if (networks_ready) update_set_networks(&saved_networks);
+        nvs_get_u8(flash, "battery_last", &last_battery);
+    }
+    active_config = saved_config;
+}
+
 static void refresh_flash_stats(FishUI *info)
 {
     nvs_stats_t stats;
@@ -204,7 +228,7 @@ static bool start_send(int index, bool solo)
     if (radio_journal.outgoing.kind) return false;
     double time = (esp_timer_get_time() - playback_origin) / 1000000.0;
     double clearance = fish_passage_clearance(&tank.items[index]);
-    FishPanel panel = fish_panel(FISH_PANEL);
+    FishPanel panel = fish_panel(active_config.panel);
     double travel = solo ? clearance + 12 / FISH_SWIM_SPEED
                          : fish_passage_wait(&tank, index, panel.width, panel.height, link_side, time,
                                              arrivals, false, NULL);
@@ -221,18 +245,22 @@ static bool start_send(int index, bool solo)
 
 static const FishPassage *visible_passage(double time)
 {
-    return passage.side && time >= passage.start && !(passage.solo && !passage.incoming && exported)
-        ? &passage : NULL;
+    if (!passage.side || time < passage.start) return NULL;
+    if (!showing_tail && passage.solo && !passage.incoming && exported &&
+        time >= passage.center + fish_passage_clearance(&tank.items[passage.index])) return NULL;
+    return &passage;
 }
 
 static void render_band(FishPanel display, int y, int rows, double now, double time, uint16_t *pixels)
 {
     const FishPassage *active = visible_passage(time);
-    fish_ui_render_routes(&ui, &tank, display.width, display.height, y, rows, now, time,
-                         battery_percent, esp_app_get_description()->version, active, arrivals, pixels);
+    fish_ui_render_routes(&ui, showing_tail ? &departing_tank : &tank, display.width, display.height, y, rows, now, time,
+                         battery_percent, esp_app_get_description()->version, active,
+                         showing_tail ? departing_arrivals : arrivals, pixels);
     if (link_side && ui.screen == FISH_AQUARIUM && (!active || !active->solo)) {
-        int center = (link_percent * (display.height - 1) + 50) / 100;
-        fish_draw_portal(display.width, display.height, y, rows, link_side, center - 10, center + 11, time, pixels);
+        int top = (portal_top * display.height + 500) / 1000;
+        int bottom = (portal_bottom * display.height + 500) / 1000;
+        fish_draw_portal(display.width, display.height, y, rows, link_side, top, bottom, time, pixels);
     }
 }
 
@@ -253,14 +281,20 @@ static bool apply_key(FishKey key)
     if (change != FISH_UI_NAVIGATION && !storage_ready) return false;
     if (change == FISH_UI_SAVE_TANK && radio_journal.outgoing.kind) return false;
     if (change == FISH_UI_UPDATE && !radio_linked) {
-        update_request(flash);
+        update_request(active_config.panel);
         next_ui.update = update_status();
     }
     if (next_ui.screen == FISH_DEVICE && ui.screen != FISH_DEVICE) refresh_flash_stats(&next_ui);
     if (change == FISH_UI_SAVE_TANK) error = save(&next);
     if (change == FISH_UI_SAVE_LANGUAGE) {
-        error = nvs_set_u8(flash, "language", next_ui.language);
-        if (error == ESP_OK) error = nvs_commit(flash);
+        DeviceConfig next_config = saved_config;
+        next_config.flags = (next_config.flags & ~CFG_LANG_RU) | (next_ui.language == FISH_RU ? CFG_LANG_RU : 0);
+        if (!config_ready) return false;
+        error = config_save(flash, &next_config);
+        if (error == ESP_OK) {
+            saved_config = next_config;
+            active_config.flags = (active_config.flags & ~CFG_LANG_RU) | (next_config.flags & CFG_LANG_RU);
+        }
     }
     if (error != ESP_OK) {
         ESP_LOGE(tag, "Menu write failed: %s", esp_err_to_name(error));
@@ -277,23 +311,26 @@ static bool apply_key(FishKey key)
 #ifndef FISH_QEMU
 typedef struct {
     int pin;
+    bool high;
     FishKey key;
     bool raw, down, held;
     int64_t changed, pressed;
 } Button;
 
-static Button buttons[] = {{.pin = PIN_LEFT, .key = FISH_LEFT},
-                           {.pin = PIN_OK, .key = FISH_OK},
-                           {.pin = PIN_RIGHT, .key = FISH_RIGHT}};
+static Button buttons[] = {{.key = FISH_LEFT}, {.key = FISH_OK}, {.key = FISH_RIGHT}};
 
 static void init_buttons(void)
 {
     for (unsigned i = 0; i < sizeof(buttons) / sizeof(*buttons); ++i) {
+        buttons[i].pin = active_config.key_pins[i];
         if (buttons[i].pin < 0) continue;
+        int mode = (active_config.key_flags >> (2 * i)) & 3;
+        buttons[i].high = (mode & 1) != 0;
         gpio_config_t input = {
             .pin_bit_mask = UINT64_C(1) << buttons[i].pin,
             .mode = GPIO_MODE_INPUT,
-            .pull_up_en = GPIO_PULLUP_ENABLE,
+            .pull_up_en = mode == 0 ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
+            .pull_down_en = mode == 1 ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE,
         };
         ESP_ERROR_CHECK(gpio_config(&input));
     }
@@ -304,7 +341,7 @@ static void poll_buttons(int64_t now)
     for (unsigned i = 0; i < sizeof(buttons) / sizeof(*buttons); ++i) {
         Button *button = &buttons[i];
         if (button->pin < 0) continue;
-        bool raw = gpio_get_level(button->pin) == 0;
+        bool raw = gpio_get_level(button->pin) == button->high;
         if (raw != button->raw) {
             button->raw = raw;
             button->changed = now;
@@ -328,12 +365,15 @@ static void poll_buttons(int64_t now)
 }
 #endif
 
-#if FISH_BATTERY && !defined(FISH_QEMU)
+#ifndef FISH_QEMU
 static adc_oneshot_unit_handle_t battery_adc;
 static adc_cali_handle_t battery_calibration;
+static adc_channel_t battery_channel;
 
 static void init_battery(void)
 {
+    if (!(active_config.flags & CFG_BATTERY) || (active_config.flags & CFG_BATTERY_FIXED)) return;
+    battery_channel = battery_adc_channel(active_config.battery_pin);
     const adc_oneshot_unit_init_cfg_t unit = {.unit_id = ADC_UNIT_1};
     const adc_oneshot_chan_cfg_t channel = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
     const adc_cali_line_fitting_config_t calibration = {
@@ -341,7 +381,7 @@ static void init_battery(void)
         .default_vref = BATTERY_DEFAULT_VREF_MV,
     };
     esp_err_t error = adc_oneshot_new_unit(&unit, &battery_adc);
-    if (error == ESP_OK) error = adc_oneshot_config_channel(battery_adc, BATTERY_ADC_CHANNEL, &channel);
+    if (error == ESP_OK) error = adc_oneshot_config_channel(battery_adc, battery_channel, &channel);
     if (error == ESP_OK) error = adc_cali_create_scheme_line_fitting(&calibration, &battery_calibration);
     if (error != ESP_OK) ESP_LOGW(tag, "Battery indicator unavailable: %s", esp_err_to_name(error));
 }
@@ -349,12 +389,13 @@ static void init_battery(void)
 static void poll_battery(int64_t now)
 {
     static int64_t next_read;
+    static int64_t next_save = (int64_t)BATTERY_SAVE_MINUTES * 60 * 1000000;
     if (!battery_calibration || now < next_read) return;
     next_read = now + BATTERY_SAMPLE_MS * 1000;
     int sum = 0, count = 0;
     for (int i = 0; i < BATTERY_SAMPLES; ++i) {
         int raw, mv;
-        if (adc_oneshot_read(battery_adc, BATTERY_ADC_CHANNEL, &raw) == ESP_OK &&
+        if (adc_oneshot_read(battery_adc, battery_channel, &raw) == ESP_OK &&
             adc_cali_raw_to_voltage(battery_calibration, raw, &mv) == ESP_OK) {
             sum += mv;
             ++count;
@@ -364,6 +405,12 @@ static void poll_battery(int64_t now)
     int cell_mv = (sum / count) * (BATTERY_DIVIDER_HIGH_OHM + BATTERY_DIVIDER_LOW_OHM) / BATTERY_DIVIDER_LOW_OHM;
     int level = (cell_mv - BATTERY_EMPTY_MV) * 100 / (BATTERY_FULL_MV - BATTERY_EMPTY_MV);
     battery_percent = level < 0 ? 0 : level > 100 ? 100 : level;
+    if (storage_ready && now >= next_save &&
+        (last_battery == 255 || abs(battery_percent - last_battery) >= BATTERY_SAVE_DELTA)) {
+        next_save = now + (int64_t)BATTERY_SAVE_MINUTES * 60 * 1000000;
+        if (nvs_set_u8(flash, "battery_last", battery_percent) == ESP_OK && nvs_commit(flash) == ESP_OK)
+            last_battery = battery_percent;
+    }
 }
 #endif
 
@@ -388,6 +435,10 @@ static bool decode_hex(const char *text, uint8_t *bytes, size_t count)
 static bool radio_command(const char *line)
 {
     if (strcmp(line, "RADIO") == 0) {
+#ifdef FISH_QEMU
+        reply("CAP HOST_NETWORK");
+#endif
+        reply("CAP PORTAL_RANGE");
         uint8_t mac[RADIO_MAC];
         char result[19];
         if (radio_address(mac)) {
@@ -397,12 +448,26 @@ static bool radio_command(const char *line)
         } else reply("RADIO UNAVAILABLE");
         return true;
     }
+    if (!strncmp(line, "PORTAL_RANGE ", 13)) {
+        int top, bottom;
+        char extra;
+        if (!link_side || sscanf(line + 13, "%4d %4d %c", &top, &bottom, &extra) != 2 ||
+            top < 0 || bottom > 1000 || top >= bottom) {
+            reply("PORTAL RANGE INVALID");
+        } else {
+            portal_top = top;
+            portal_bottom = bottom;
+            link_percent = (top + bottom + 10) / 20;
+            reply("PORTAL RANGE OK");
+        }
+        return true;
+    }
     if (!strcmp(line, "RADIO_UNLINK")) {
         if (radio_linked) {
             radio_close();
             radio_linked = false;
             link_side = 0;
-            if (passage.side && !passage.incoming) passage.side = 0;
+            if (passage.side && !passage.incoming && !showing_tail) passage.side = 0;
         }
         reply("PORTAL CLOSED");
         return true;
@@ -426,6 +491,8 @@ static bool radio_command(const char *line)
             memcpy(radio_peer, mac, sizeof(mac));
             link_side = !strcmp(side, "LEFT") ? -1 : 1;
             link_percent = percent;
+            portal_top = 0;
+            portal_bottom = 1000;
             radio_linked = true;
             next_radio_send = 0;
             reply("PORTAL LINKED");
@@ -433,6 +500,11 @@ static bool radio_command(const char *line)
         return true;
     }
 #ifdef FISH_QEMU
+    if (!strcmp(line, "HOST_NETWORK 1") || !strcmp(line, "HOST_NETWORK 0")) {
+        ui.online = line[13] == '1';
+        reply("OK HOST_NETWORK");
+        return true;
+    }
     if (!strncmp(line, "AIR RX ", 7)) {
         RadioPacket packet;
         reply(decode_hex(line + 7, (uint8_t *)&packet, sizeof(packet)) && radio_inject(&packet)
@@ -498,8 +570,17 @@ static void handle_radio(RadioPacket packet, double time)
         if (packet.kind == 'A' && index < next.count)
             memmove(&next.items[index], &next.items[index + 1], (size_t)(--next.count - index) * sizeof(Fish));
         journal.outgoing.kind = 0;
+        // Commit the ACK immediately. Keep a render-only copy until the tail clears
+        // the seam, so an early ACK cannot cut the fish in half or shift its neighbors.
+        bool tail = packet.kind == 'A' && passage.side && !passage.incoming && index < tank.count &&
+                    time < passage.center + fish_passage_clearance(&tank.items[index]);
+        if (tail) {
+            departing_tank = tank;
+            memcpy(departing_arrivals, arrivals, sizeof(arrivals));
+        }
         if (save_with_radio(&next, &journal) != ESP_OK) return;
-        passage.side = 0;
+        showing_tail = tail;
+        if (!tail) passage.side = 0;
         if (packet.kind == 'A') {
             if (ui.fish >= tank.count) ui.fish = tank.count ? tank.count - 1 : 0;
             if (packet.solo) {
@@ -533,6 +614,7 @@ static bool transfer_command(const char *line)
     size_t length = args ? (size_t)(args - line) : strlen(line);
     if (strcmp(line, "UNLINK") == 0) {
         if (radio_linked) radio_command("RADIO_UNLINK");
+        showing_tail = false;
         passage.side = link_side = 0;
         reply("OK UNLINKED");
         return true;
@@ -547,6 +629,8 @@ static bool transfer_command(const char *line)
         else {
             link_side = strcmp(side, "LEFT") == 0 ? -1 : 1;
             link_percent = percent;
+            portal_top = 0;
+            portal_bottom = 1000;
             reply("OK LINKED");
         }
         return true;
@@ -628,10 +712,15 @@ static bool transfer_command(const char *line)
 static void advance_passage(double time)
 {
     if (!passage.side) return;
-    double clearance = fish_passage_clearance(&tank.items[passage.index]);
-    if (passage.incoming) {
-        if (time >= passage.center + clearance) passage.side = 0;
-    } else if (!exported && time >= passage.center + clearance) {
+    const Tank *visible = showing_tail ? &departing_tank : &tank;
+    double clearance = fish_passage_clearance(&visible->items[passage.index]);
+    if (passage.incoming || showing_tail) {
+        if (time >= passage.center + clearance) {
+            passage.side = 0;
+            showing_tail = false;
+        }
+    // Radio peers start at center - clearance. Legacy serial export waits for full exit.
+    } else if (!exported && time >= passage.center + (radio_linked ? -clearance : clearance)) {
         Tank single = {.count = 1, .items = {tank.items[passage.index]}};
         char text[FISH_SNAPSHOT_CAP];
         fish_encode(&single, text);
@@ -656,10 +745,209 @@ static void advance_passage(double time)
     }
 }
 
+static void encode_hex(char *output, const void *value, size_t count)
+{
+    const uint8_t *bytes = value;
+    const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < count; ++i) {
+        output[2 * i] = hex[bytes[i] >> 4];
+        output[2 * i + 1] = hex[bytes[i] & 15];
+    }
+    output[2 * count] = 0;
+}
+
+static bool settings_command(const char *line)
+{
+    if (!strcmp(line, "CONFIG")) {
+        char status[280], encoded[2 * sizeof(DeviceConfig) + 1];
+        const DeviceConfig *c = &saved_config;
+        encode_hex(encoded, c, sizeof(*c));
+        snprintf(status, sizeof(status),
+                 "CONFIG V=%u FLAGS=%u BATT=%d,%u LAST=%d LIVE=%d LCD=%u,%d,%d,%d,%d,%d,%d,%u,%u,%u,%u DATA=%s KEYS=%d,%d,%d,%u PENDING=%d",
+                 c->version, c->flags, c->battery_pin, c->battery_value,
+                 last_battery <= 100 ? last_battery : -1, battery_percent, c->panel,
+                 c->lcd_pins[0], c->lcd_pins[1], c->lcd_pins[2], c->lcd_pins[3], c->lcd_pins[4], c->lcd_pins[5],
+                 c->spi_mhz, c->x_gap, c->y_gap, c->display_flags, encoded, c->key_pins[0], c->key_pins[1], c->key_pins[2],
+                 c->key_flags, memcmp(c, &active_config, sizeof(*c)) != 0);
+        reply(status);
+        return true;
+    }
+    if (!strncmp(line, "CONFIG ", 7)) {
+        const char *args = line + 7;
+        if (!strcmp(args, "REBOOT")) {
+            if (radio_linked || passage.side || update_busy()) { reply("ERR BUSY"); return true; }
+            reply("OK REBOOT");
+            uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(100));
+            esp_restart();
+        }
+        DeviceConfig next = saved_config;
+        char extra, mode[6];
+        int enabled, pin, value, panel, lcd[6], mhz, x, y, flags, keys[3];
+        bool reset = !strcmp(args, "RESET");
+        if (!strncmp(args, "PUT ", 4)) {
+            DeviceConfig baseline;
+            char token[2 * sizeof(DeviceConfig) + 1];
+            const char *separator = strchr(args + 4, ' ');
+            if (!separator || (size_t)(separator - args - 4) != sizeof(token) - 1) {
+                reply("ERR CONFIG");
+                return true;
+            }
+            memcpy(token, args + 4, sizeof(token) - 1);
+            token[sizeof(token) - 1] = 0;
+            if (!decode_hex(token, (uint8_t *)&baseline, sizeof(baseline)) ||
+                !decode_hex(separator + 1, (uint8_t *)&next, sizeof(next))) {
+                reply("ERR CONFIG");
+                return true;
+            }
+            if (memcmp(&baseline, &saved_config, sizeof(baseline))) {
+                reply("ERR STALE");
+                return true;
+            }
+        } else if (reset) {
+#ifdef FISH_QEMU
+            next = config_defaults(FISH_PANEL, FISH_BATTERY, true);
+#else
+            next = config_defaults(FISH_PANEL, FISH_BATTERY, false);
+#endif
+        } else if (sscanf(args, "BATTERY %1d %5s %3d %3d %c", &enabled, mode, &pin, &value, &extra) == 4 &&
+                   enabled >= 0 && enabled <= 1 && (!strcmp(mode, "ADC") || !strcmp(mode, "FIXED")) &&
+                   pin >= -1 && pin <= 39 && value >= 0 && value <= 100) {
+            next.flags = (next.flags & ~(CFG_BATTERY | CFG_BATTERY_FIXED)) |
+                         (enabled ? CFG_BATTERY : 0) | (!strcmp(mode, "FIXED") ? CFG_BATTERY_FIXED : 0);
+            next.battery_pin = pin;
+            next.battery_value = value;
+        } else if (sscanf(args, "DISPLAY %1d %3d %3d %3d %3d %3d %3d %3d %4d %4d %3d %c",
+                          &panel, &lcd[0], &lcd[1], &lcd[2], &lcd[3], &lcd[4], &lcd[5], &mhz, &x, &y, &flags, &extra) == 11 &&
+                   panel >= 0 && panel <= 2 && mhz >= 1 && mhz <= 40 &&
+                   x >= 0 && x <= 255 && y >= 0 && y <= 255 && flags >= 0 && flags <= 63) {
+            for (int i = 0; i < LCD_PIN_COUNT; ++i) {
+                if (lcd[i] < -1 || lcd[i] > 33) { reply("ERR CONFIG"); return true; }
+                next.lcd_pins[i] = lcd[i];
+            }
+            next.panel = panel;
+            next.spi_mhz = mhz;
+            next.x_gap = x;
+            next.y_gap = y;
+            next.display_flags = flags;
+        } else if (sscanf(args, "KEYS %3d %3d %3d %3d %c", &keys[0], &keys[1], &keys[2], &flags, &extra) == 4 &&
+                   flags >= 0 && flags <= 63) {
+            for (int i = 0; i < 3; ++i) {
+                if (keys[i] < -1 || keys[i] > 39) { reply("ERR CONFIG"); return true; }
+                next.key_pins[i] = keys[i];
+            }
+            next.key_flags = flags;
+        } else {
+            reply("ERR CONFIG");
+            return true;
+        }
+        if ((!config_ready && !reset) || !config_valid(&next)) {
+            reply("ERR CONFIG");
+        } else if ((config_ready && !memcmp(&saved_config, &next, sizeof(next))) ||
+                   config_save(flash, &next) == ESP_OK) {
+            saved_config = next;
+            config_ready = true;
+            refresh_flash_stats(&ui);
+            reply("OK CONFIG REBOOT REQUIRED");
+        } else reply("ERR WRITE");
+        return true;
+    }
+    if (strcmp(line, "WIFI") != 0 && strncmp(line, "WIFI ", 5)) return false;
+    const char *args = line[4] ? line + 5 : "LIST";
+    if (!strcmp(args, "LIST")) {
+        char status[50];
+        snprintf(status, sizeof(status), "WIFI LIST %u", saved_networks.count);
+        reply(status);
+        for (int i = 0; i < saved_networks.count; ++i) {
+            snprintf(status, sizeof(status), "WIFI %d %s", i + 1, saved_networks.entries[i].ssid);
+            reply(status);
+        }
+        return true;
+    }
+    if (!strcmp(args, "READ")) {
+        if (!networks_ready) { reply("ERR WIFI"); return true; }
+        char status[220], ssid[65], password[127];
+        snprintf(status, sizeof(status), "WIFI READ %u", saved_networks.count);
+        reply(status);
+        for (int i = 0; i < saved_networks.count; ++i) {
+            const SavedNetwork *entry = &saved_networks.entries[i];
+            encode_hex(ssid, entry->ssid, strlen(entry->ssid));
+            encode_hex(password, entry->password, strlen(entry->password));
+            snprintf(status, sizeof(status), "WIFI SAVED %d %s %s", i + 1, ssid, *password ? password : "-");
+            reply(status);
+        }
+        return true;
+    }
+    if (update_busy()) { reply("ERR BUSY"); return true; }
+    SavedNetworks next = saved_networks;
+    int index, destination;
+    char extra;
+    if (!strcmp(args, "CLEAR")) {
+        next.count = 0;
+    } else if (!networks_ready) {
+        reply("ERR WIFI");
+        return true;
+    } else if (sscanf(args, "DEL %1d %c", &index, &extra) == 1) {
+        if (index < 1 || index > next.count) { reply("ERR WIFI"); return true; }
+        memmove(&next.entries[index - 1], &next.entries[index], (next.count - index) * sizeof(SavedNetwork));
+        --next.count;
+    } else if (sscanf(args, "MOVE %1d %1d %c", &index, &destination, &extra) == 2) {
+        if (index < 1 || index > next.count || destination < 1 || destination > next.count) {
+            reply("ERR WIFI");
+            return true;
+        }
+        SavedNetwork moved = next.entries[index - 1];
+        if (index < destination)
+            memmove(&next.entries[index - 1], &next.entries[index], (destination - index) * sizeof(moved));
+        else if (index > destination)
+            memmove(&next.entries[destination], &next.entries[destination - 1], (index - destination) * sizeof(moved));
+        next.entries[destination - 1] = moved;
+    } else {
+        int replace = -1;
+        if (!strncmp(args, "ADD ", 4)) args += 4;
+        else if (!strncmp(args, "CHANGE ", 7)) {
+            int position = args[7] - '0';
+            if (position < 1 || position > next.count || args[8] != ' ') {
+                reply("ERR WIFI");
+                return true;
+            }
+            replace = position - 1;
+            args += 9; // Consume only one separator to keep leading spaces in the SSID.
+        }
+        const char *separator = strchr(args, '|');
+        size_t ssid = separator ? (size_t)(separator - args) : 0;
+        size_t password = separator ? strlen(separator + 1) : 0;
+        if (!ssid || ssid > 32 || password > 63 || (password && password < 8)) {
+            reply("ERR WIFI");
+            return true;
+        }
+        SavedNetwork entry = {0};
+        memcpy(entry.ssid, args, ssid);
+        memcpy(entry.password, separator + 1, password);
+        for (index = 0; index < next.count && strcmp(next.entries[index].ssid, entry.ssid); ++index) {}
+        if (replace >= 0) {
+            if (index < next.count && index != replace) { reply("ERR WIFI DUPLICATE"); return true; }
+            index = replace;
+        } else if (index == next.count) {
+            if (next.count == WIFI_SETTINGS_MAX) { reply("ERR WIFI FULL"); return true; }
+            ++next.count;
+        }
+        next.entries[index] = entry;
+    }
+    if (networks_save(flash, &next) != ESP_OK) reply("ERR WRITE");
+    else {
+        saved_networks = next;
+        networks_ready = true;
+        update_set_networks(&saved_networks);
+        refresh_flash_stats(&ui);
+        reply("OK WIFI");
+    }
+    return true;
+}
+
 static void command(char *line)
 {
     if (strcmp(line, "HELP") == 0) {
-        reply("OK INFO, DEVICE, RADIO, RADIO_LINK <side> <row%> <MAC> <key>, RADIO_UNLINK, WIFI <SSID>|<password>, UI, GET, PUT <base> <next>, KEY LEFT|OK|RIGHT|HOLD, LINK LEFT|RIGHT <row%>, UNLINK, SEND <index>, RECEIVE <record> [FAST], RELEASE <record>, HELP");
+        reply("OK INFO, DEVICE, RADIO, RADIO_LINK <side> <row%> <MAC> <key>, RADIO_UNLINK, PORTAL_RANGE <top> <bottom>, CONFIG, CONFIG PUT|BATTERY|DISPLAY|KEYS|REBOOT|RESET, WIFI LIST|READ|ADD|CHANGE|DEL|MOVE|CLEAR, UI, GET, PUT <base> <next>, KEY LEFT|OK|RIGHT|HOLD, LINK LEFT|RIGHT <row%>, UNLINK, SEND <index>, RECEIVE <record> [FAST], RELEASE <record>, HELP");
         return;
     }
     if (strcmp(line, "UI") == 0) {
@@ -681,7 +969,7 @@ static void command(char *line)
     }
     if (strcmp(line, "INFO") == 0) {
         char status[96];
-        FishPanel panel = fish_panel(FISH_PANEL);
+        FishPanel panel = fish_panel(active_config.panel);
         snprintf(status, sizeof(status), "INFO FISHERY/1 ESP32 ST7789 %dx%d NVS=%s",
                  panel.width, panel.height, storage_ready ? "OK" : "ERROR");
         reply(status);
@@ -697,15 +985,9 @@ static void command(char *line)
         return;
     }
     if (radio_command(line)) return;
+    if (flash_open && settings_command(line)) return;
     if (!storage_ready) {
         reply("ERR STORAGE_UNAVAILABLE");
-        return;
-    }
-    if (strncmp(line, "WIFI ", 5) == 0) {
-        if (update_wifi_config(flash, line + 5)) {
-            refresh_flash_stats(&ui);
-            reply("OK WIFI");
-        } else reply("ERR WIFI");
         return;
     }
     if (transfer_command(line)) return;
@@ -752,7 +1034,7 @@ static void poll_serial(void)
             else if (length) { line[length] = 0; command(line); }
             length = 0;
             bad = false;
-        } else if (ch < 32 || ch > 126 || length == sizeof(line) - 1) {
+        } else if ((unsigned char)ch < 32 || (unsigned char)ch == 127 || length == sizeof(line) - 1) {
             bad = true;
         } else if (!bad) {
             line[length++] = ch;
@@ -773,12 +1055,12 @@ static esp_lcd_panel_handle_t init_display(FishPanel display)
     transferred = xSemaphoreCreateBinary();
     configASSERT(transferred);
     const spi_bus_config_t bus = {
-        .sclk_io_num = PIN_SCLK, .mosi_io_num = PIN_MOSI, .miso_io_num = -1,
+        .sclk_io_num = active_config.lcd_pins[LCD_PIN_SCLK], .mosi_io_num = active_config.lcd_pins[LCD_PIN_MOSI], .miso_io_num = -1,
         .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = display.width * LCD_BAND_ROWS * 2,
     };
     ESP_ERROR_CHECK(spi_bus_initialize(LCD_SPI_HOST, &bus, SPI_DMA_CH_AUTO));
     const esp_lcd_panel_io_spi_config_t io_config = {
-        .dc_gpio_num = PIN_DC, .cs_gpio_num = PIN_CS, .pclk_hz = LCD_SPI_HZ,
+        .dc_gpio_num = active_config.lcd_pins[LCD_PIN_DC], .cs_gpio_num = active_config.lcd_pins[LCD_PIN_CS], .pclk_hz = active_config.spi_mhz * 1000000,
         .lcd_cmd_bits = 8, .lcd_param_bits = 8, .spi_mode = 0, .trans_queue_depth = 1,
     };
     esp_lcd_panel_io_handle_t io;
@@ -786,20 +1068,20 @@ static esp_lcd_panel_handle_t init_display(FishPanel display)
     const esp_lcd_panel_io_callbacks_t callbacks = {.on_color_trans_done = on_transfer};
     ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(io, &callbacks, NULL));
     const esp_lcd_panel_dev_config_t config = {
-        .reset_gpio_num = PIN_RST, .rgb_ele_order = LCD_COLOR_ORDER, .bits_per_pixel = 16,
+        .reset_gpio_num = active_config.lcd_pins[LCD_PIN_RST], .rgb_ele_order = active_config.display_flags & LCD_BGR ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16,
     };
     esp_lcd_panel_handle_t panel;
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io, &config, &panel));
     ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-    ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, LCD_INVERT));
+    ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, (active_config.display_flags & LCD_INVERT) != 0));
     ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, display.swap_xy));
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, display.mirror_x, display.mirror_y));
     ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel, display.x_gap, display.y_gap));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
-    if (PIN_BL >= 0) {
-        ESP_ERROR_CHECK(gpio_set_direction(PIN_BL, GPIO_MODE_OUTPUT));
-        ESP_ERROR_CHECK(gpio_set_level(PIN_BL, LCD_BL_ON));
+    if (active_config.lcd_pins[LCD_PIN_BL] >= 0) {
+        ESP_ERROR_CHECK(gpio_set_direction(active_config.lcd_pins[LCD_PIN_BL], GPIO_MODE_OUTPUT));
+        ESP_ERROR_CHECK(gpio_set_level(active_config.lcd_pins[LCD_PIN_BL], (active_config.display_flags & LCD_BL_LOW) == 0));
     }
     return panel;
 }
@@ -851,9 +1133,8 @@ void app_main(void)
     storage_ready = error == ESP_OK;
     if (storage_ready) ESP_LOGI(tag, "Loaded %d fish from NVS", tank.count);
     else ESP_LOGE(tag, "Collection unavailable: %s", esp_err_to_name(error));
-    uint8_t language = FISH_INITIAL_LANGUAGE;
-    if (storage_ready) nvs_get_u8(flash, "language", &language);
-    ui = fish_ui_init(language);
+    load_config();
+    ui = fish_ui_init(active_config.flags & CFG_LANG_RU ? FISH_RU : FISH_EN);
 #ifdef FISH_QEMU
     ui.virtual_device = true;
 #endif
@@ -864,24 +1145,27 @@ void app_main(void)
         ui.update = update_status();
     }
 
-    FishPanel display = fish_panel(FISH_PANEL);
+    FishPanel display = fish_panel(active_config.panel);
     fish_assign_routes(&tank, display.width, display.height, arrivals);
 #ifdef FISH_QEMU
     init_virtual_display(display);
 #else
-    if (LCD_X_GAP >= 0) display.x_gap = LCD_X_GAP;
-    if (LCD_Y_GAP >= 0) display.y_gap = LCD_Y_GAP;
-    if (LCD_SWAP_XY >= 0) display.swap_xy = LCD_SWAP_XY != 0;
-    if (LCD_MIRROR_X >= 0) display.mirror_x = LCD_MIRROR_X != 0;
-    if (LCD_MIRROR_Y >= 0) display.mirror_y = LCD_MIRROR_Y != 0;
+    display.x_gap = active_config.x_gap;
+    display.y_gap = active_config.y_gap;
+    display.swap_xy = (active_config.display_flags & LCD_SWAP) != 0;
+    display.mirror_x = (active_config.display_flags & LCD_MIRROR_X) != 0;
+    display.mirror_y = (active_config.display_flags & LCD_MIRROR_Y) != 0;
     esp_lcd_panel_handle_t panel = init_display(display);
     init_buttons();
 #endif
+    if (active_config.flags & CFG_BATTERY) {
 #ifdef FISH_QEMU
-    battery_percent = BATTERY_QEMU_PERCENT;
-#elif FISH_BATTERY
-    init_battery();
+        battery_percent = active_config.battery_value;
+#else
+        if (active_config.flags & CFG_BATTERY_FIXED) battery_percent = active_config.battery_value;
+        else init_battery();
 #endif
+    }
 #ifdef FISH_QEMU
     const int band_rows = QEMU_BAND_ROWS;
 #else
@@ -898,12 +1182,14 @@ void app_main(void)
         int64_t tick = esp_timer_get_time();
 #ifndef FISH_QEMU
         poll_buttons(tick);
-#if FISH_BATTERY
         poll_battery(tick);
-#endif
 #endif
         double now = tick / 1000000.0;
         double time = (tick - playback_origin) / 1000000.0;
+        update_poll(tick);
+#ifndef FISH_QEMU
+        ui.online = update_internet_available();
+#endif
         advance_passage(time);
         poll_radio(tick, time);
 #ifdef FISH_QEMU

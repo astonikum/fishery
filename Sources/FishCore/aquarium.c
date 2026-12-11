@@ -173,7 +173,7 @@ void fish_draw_portal(int width, int height, int first_row, int rows, int side, 
 {
     MenuSurface s = {width, first_row, first_row + rows, pixels};
     top = max_int(top, 0);
-    bottom = min_int(bottom, height - (height < 100 ? 3 : 5));
+    bottom = min_int(bottom, height - fish_sand_height(height));
     int span = bottom - top;
     if (span < 2) return;
 
@@ -385,8 +385,25 @@ static void chevron(MenuSurface s, int x, int y, int direction, int size)
     segment(s, x, y, x + direction * size, y + size, MUTED);
 }
 
-static void battery(MenuSurface s, int percent)
+static void badge_rect(MenuSurface s, int x, int y, int w, int h, uint16_t color)
 {
+    enum { scale = 2 };
+    rect(s, x * scale, y * scale, w * scale, h * scale, color);
+}
+
+static void status_badge(MenuSurface s, int percent, bool online)
+{
+    if (online) {
+        // Nine pixels across, with a one-pixel gap between the arcs.
+        static const uint16_t wifi[] = {0x07c, 0x183, 0x038, 0x044, 0x010, 0x010};
+        int left = percent < 0 ? 0 : 19;
+        badge_rect(s, left, 0, 13, 9, 0);
+        badge_rect(s, left + 12, 0, 1, 9, BORDER);
+        badge_rect(s, left, 8, 13, 1, BORDER);
+        for (int y = 0; y < 6; ++y)
+            for (int x = 0; x < 9; ++x)
+                if (wifi[y] & (1 << x)) badge_rect(s, left + 2 + x, y + 1, 1, 1, WHITE);
+    }
     if (percent < 0) return;
     percent = min_int(percent, 100);
     static const uint8_t digits[][5] = {
@@ -398,14 +415,14 @@ static void battery(MenuSurface s, int percent)
     uint16_t color = percent <= 20 ? RED : WHITE;
     char label[5];
     snprintf(label, sizeof(label), "%d%%", percent);
-    rect(s, 0, 0, width, height, 0);
-    rect(s, width - 1, 0, 1, height, BORDER);
-    rect(s, 0, height - 1, width, 1, BORDER);
+    badge_rect(s, 0, 0, width, height, 0);
+    badge_rect(s, width - 1, 0, 1, height, BORDER);
+    badge_rect(s, 0, height - 1, width, 1, BORDER);
     for (int i = 0; label[i]; ++i) {
         const uint8_t *rows = digits[label[i] == '%' ? 10 : label[i] - '0'];
         for (int y = 0; y < 5; ++y)
             for (int x = 0; x < 3; ++x)
-                if (rows[y] & (4 >> x)) rect(s, 2 + i * 4 + x, 2 + y, 1, 1, color);
+                if (rows[y] & (4 >> x)) badge_rect(s, 2 + i * 4 + x, 2 + y, 1, 1, color);
     }
 }
 
@@ -562,7 +579,7 @@ static void render_scene(const FishUI *ui, const Tank *tank, int width, int heig
     if (ui->screen == FISH_AQUARIUM || ui->screen == FISH_PLACE || solo) {
         fish_render_crossings(tank, width, height, first_row, rows, swim_time, passages, count, arrivals, pixels);
         if (!solo && ui->screen == FISH_PLACE) {
-            int x, w, h, bottom = height - (height < 100 ? 3 : 5);
+            int x, w, h, bottom = height - fish_sand_height(height);
             decor_bounds(ui->decor, ui->slot, width, height, &x, &w, &h);
             int id = tank->slots[ui->slot];
             bool remove = id == ui->decor + 1;
@@ -575,7 +592,7 @@ static void render_scene(const FishUI *ui, const Tank *tank, int width, int heig
             uint16_t color = remove || !available ? RED : GOLD;
             frame(s, x - 1, bottom - h - 1, w + 2, h + 4, color);
             header(s, hint, 12, 1);
-        } else if (!solo) battery(s, battery_percent);
+        } else if (!solo) status_badge(s, battery_percent, ui->online);
         return;
     }
     memset(pixels, 0, (size_t)width * rows * sizeof(*pixels));

@@ -7,7 +7,7 @@ struct DeviceFlashView: View {
     @ObservedObject var guest: GuestFirmware
 
     var body: some View {
-        let qemu = device.type == .virtual && guest.installed
+        let qemu = device.type == .virtual
         Hardware(device: device, serial: qemu ? guest.serial : serial, qemu: qemu).id(qemu)
     }
 }
@@ -18,10 +18,11 @@ struct Hardware: View {
     var qemu = false
     @State private var ports = Serial.ports()
     @State private var writing = false
-    @State private var uploading = false
     @State private var command = ""
-    private enum ConsoleMode: Hashable { case raw, hex, activity }
-    @State private var consoleMode = ConsoleMode.raw
+    private enum ConsoleMode: Hashable { case terminal, raw, hex, activity }
+    @State private var consoleMode = ConsoleMode.terminal
+    @State private var findRequest = 0
+    @State private var showSensitive = false
     @State private var selected: String?
 
     private var draft: String { serial.draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -57,9 +58,6 @@ struct Hardware: View {
         .confirmationDialog("Write the collection to flash?", isPresented: $writing, titleVisibility: .visible) {
             Button("Write", role: .destructive) { serial.writeSnapshot(draft) }
         } message: { Text(device.displayName) }
-        .confirmationDialog("Flash ESP32 for \(Device.label(device.panel))?", isPresented: $uploading, titleVisibility: .visible) {
-            Button("Write firmware") { serial.upload(panel: device.panel, to: serial.path) }
-        } message: { Text(serial.path) }
     }
 
     private var connectionBar: some View {
@@ -85,8 +83,6 @@ struct Hardware: View {
                 if serial.connected { serial.disconnect() } else { serial.connect(serial.path) }
             }
             .disabled(serial.path.isEmpty || serial.flashing)
-            Button("Flash ESP32…") { uploading = true }
-                .disabled(serial.path.isEmpty || serial.pending || serial.flashing)
             if serial.flashing { ProgressView().controlSize(.small) }
         }
         .padding(12)
@@ -100,7 +96,9 @@ struct Hardware: View {
                 Text("FISH1").font(.caption.monospaced()).foregroundStyle(.secondary)
             }
             if qemu && !serial.connected {
-                Text("Start QEMU from the sidebar. Firmware supporting Fishery serial commands can read and write this flash.")
+                Text("Start QEMU with Play in the sidebar.").font(.caption).foregroundStyle(.secondary)
+            } else if qemu && !serial.supportsSnapshot {
+                Text("The serial console is connected. Flash editing requires Fishery firmware.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let report = serial.deviceReport {
@@ -120,7 +118,7 @@ struct Hardware: View {
                 .accessibilityLabel("Flash snapshot")
             HStack {
                 Button("Read") { serial.readSnapshot() }
-                    .disabled(!serial.connected || serial.pending)
+                    .disabled(!serial.connected || !serial.supportsSnapshot || serial.pending)
                     .help("Load the saved collection into the editor")
                 Button("Write…") { writing = true }
                     .disabled(!serial.connected || serial.pending || serial.snapshot == nil ||
@@ -146,6 +144,7 @@ struct Hardware: View {
                     .font(.headline)
                 Spacer()
                 Picker("Serial output", selection: $consoleMode) {
+                    Text("Terminal").tag(ConsoleMode.terminal)
                     Text("Raw RX").tag(ConsoleMode.raw)
                     Text("Hex RX").tag(ConsoleMode.hex)
                     Text("Activity").tag(ConsoleMode.activity)
@@ -153,26 +152,27 @@ struct Hardware: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .fixedSize()
-                if consoleMode != .activity { Button("Clear") { serial.clearReceived() } }
+                Button("Find", systemImage: "magnifyingglass") { findRequest += 1 }
+                    .labelStyle(.iconOnly)
+                if consoleMode != .activity {
+                    Button("Clear", systemImage: "trash") { serial.clearReceived() }
+                        .labelStyle(.iconOnly)
+                }
+                if consoleMode == .terminal {
+                    Button(showSensitive ? "Hide sensitive TX" : "Show sensitive TX",
+                           systemImage: showSensitive ? "eye.slash" : "eye") { showSensitive.toggle() }
+                        .labelStyle(.iconOnly)
+                        .help(showSensitive ? "Hide passwords and peer keys in outgoing commands."
+                                            : "Show outgoing passwords and peer keys in this console.")
+                }
             }
             let consoleText = switch consoleMode {
+            case .terminal: showSensitive ? serial.fullTerminalText : serial.terminalText
             case .raw: serial.receivedText
             case .hex: serial.receivedHex
             case .activity: serial.log.joined(separator: "\n")
             }
-            ScrollViewReader { reader in
-                ScrollView {
-                    Text(verbatim: consoleText)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(7)
-                    Color.clear.frame(height: 1).id("end")
-                }
-                .background(.black.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-                .onAppear { reader.scrollTo("end", anchor: .bottom) }
-                .onChange(of: consoleText) { _, _ in reader.scrollTo("end", anchor: .bottom) }
-            }
+            SerialConsoleText(text: consoleText, findRequest: findRequest)
             HStack {
                 TextField("Command, e.g. HELP", text: $command)
                     .font(.system(.caption, design: .monospaced))

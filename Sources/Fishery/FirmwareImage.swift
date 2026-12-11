@@ -9,10 +9,23 @@ struct FirmwareError: LocalizedError {
 struct FirmwareImage {
     static let buildRoot = Bundle.main.bundleURL.deletingLastPathComponent()
     static let projectRepository = "https://github.com/Astonikum/fishery"
-    static let builtInVersion = "0.4.0"
+    static let builtInVersion = "0.5.0"
     static let maxBytes = 16 * 1024 * 1024
     let name: String
     let data: Data
+    let versions: [AppVersion]
+
+    struct AppVersion: Identifiable {
+        let offset: Int
+        let value: String
+        var id: Int { offset }
+    }
+
+    static func localBuildDirectory(panel: Int) -> URL? {
+        let profiles = [240, 135, 172]
+        guard profiles.indices.contains(panel) else { return nil }
+        return buildRoot.appendingPathComponent("firmware-\(profiles[panel])")
+    }
 
     init(file: URL, name: String? = nil) throws {
         let values = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
@@ -22,6 +35,32 @@ struct FirmwareImage {
         self.name = name ?? file.lastPathComponent
         data = try Data(contentsOf: file)
         guard (1...Self.maxBytes).contains(data.count) else { throw FirmwareError("Invalid image size.") }
+        versions = Self.appVersions(in: data)
+    }
+
+    private static func appVersions(in data: Data) -> [AppVersion] {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            func appVersion(at offset: Int) -> AppVersion? {
+                // ESP-IDF places esp_app_desc_t at the start of the first segment.
+                let descriptor = offset + 24 + 8
+                guard descriptor + 256 <= bytes.count, bytes[offset] == 0xe9,
+                      (1...16).contains(bytes[offset + 1]),
+                      bytes[descriptor..<(descriptor + 4)].elementsEqual([0x32, 0x54, 0xcd, 0xab])
+                else { return nil }
+
+                let segmentLength = Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 28, as: UInt32.self)))
+                guard segmentLength >= 256, segmentLength <= bytes.count - descriptor else { return nil }
+                let field = bytes[(descriptor + 16)..<(descriptor + 48)]
+                guard let end = field.firstIndex(of: 0), end > field.startIndex,
+                      field[..<end].allSatisfy({ $0 >= 32 && $0 != 127 }),
+                      let value = String(bytes: field[..<end], encoding: .utf8) else { return nil }
+                return AppVersion(offset: offset, value: value)
+            }
+
+            if let application = appVersion(at: 0) { return [application] }
+            // ESP32 app partitions in a merged flash image are 64 KiB aligned.
+            return stride(from: 0x10000, to: bytes.count, by: 0x10000).compactMap { appVersion(at: $0) }
+        }
     }
 
     func validate(offset: Int, capacity: Int, application: Bool) throws {

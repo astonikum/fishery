@@ -23,7 +23,7 @@ typedef struct {
     double entered_at, scrolled_at, protected_until;
     double transport_failed_until;
     FishUpdate update;
-    bool virtual_device;
+    bool virtual_device, online;
     char uuid[37];
     int flash_used, flash_free;
 } FishUI;

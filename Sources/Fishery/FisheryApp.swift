@@ -12,10 +12,12 @@ struct FisheryApp: App {
         }
         .defaultSize(width: 1120, height: 750)
 
-        WindowGroup("Aquarium", for: UUID.self) { $id in
+        WindowGroup("Aquarium", id: "physical-preview", for: UUID.self) { $id in
             if let device = workspace.devices.first(where: { $0.id == id }) {
-                DeviceDisplayWindow(workspace: workspace, device: device, guest: workspace.guest(for: device))
-                    .navigationTitle(device.displayName)
+                if device.type == .physical {
+                    Aquarium(workspace: workspace, device: device, serial: workspace.serial(for: device))
+                        .navigationTitle(device.displayName)
+                }
             }
         }
         .windowResizability(.contentSize)
@@ -27,6 +29,9 @@ struct Manager: View {
     @Environment(\.openWindow) private var openWindow
     @State private var selected: UUID?
     @State private var tab = "Settings"
+    @State private var renameTarget: Device?
+    @State private var newName = ""
+    @State private var removalTarget: Device?
 
     var body: some View {
         NavigationSplitView {
@@ -38,15 +43,11 @@ struct Manager: View {
                                 Label(device.displayName, systemImage: kind.icon)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
-                                Button {
-                                    play(device)
-                                } label: {
-                                    Image(systemName: "play.fill")
+                                if device.type == .virtual {
+                                    GuestPlayButton(guest: workspace.guest(for: device)) { play(device) }
                                 }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("Play \(device.displayName)")
-                                .help("Open aquarium window")
                             }
+                            .contextMenu { deviceActions(device) }
                             .tag(device.id)
                         }
                     }
@@ -72,9 +73,10 @@ struct Manager: View {
                     .padding(14)
                     Divider()
                     if tab == "Settings" {
-                        DeviceSettings(workspace: workspace, device: device).id(device.id)
+                        DeviceSettings(device: device, serial: workspace.serial(for: device),
+                                       guest: workspace.guest(for: device)).id(device.id)
                     } else if tab == "Firmware" {
-                        FirmwareView(workspace: workspace, device: device, serial: workspace.serial(for: device),
+                        FirmwareView(device: device, serial: workspace.serial(for: device),
                                      guest: workspace.guest(for: device)).id(device.id)
                     } else {
                         DeviceFlashView(device: device, serial: workspace.serial(for: device),
@@ -87,7 +89,27 @@ struct Manager: View {
             }
         }
         .onAppear { if selected == nil { selected = workspace.devices.first?.id } }
-        .alert("Fishery Storage", isPresented: Binding(
+        .alert("Rename device", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        ), presenting: renameTarget) { device in
+            TextField("Local name", text: $newName)
+            Button("Rename") { commitRename(device.id) }
+                .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in Text("This name is used in Fishery.") }
+        .confirmationDialog("Remove device from Fishery?", isPresented: Binding(
+            get: { removalTarget != nil },
+            set: { if !$0 { removalTarget = nil } }
+        ), titleVisibility: .visible, presenting: removalTarget) { device in
+            Button("Remove", role: .destructive) { removeDevice(device.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: { device in
+            Text(device.type == .virtual
+                 ? "\(device.displayName) will be removed from the sidebar. Its local flash files will be kept."
+                 : "\(device.displayName) will be removed from the sidebar. Data on the ESP32 will be kept.")
+        }
+        .alert("Fishery", isPresented: Binding(
             get: { workspace.error != nil },
             set: { if !$0 { workspace.error = nil } }
         )) {
@@ -95,19 +117,84 @@ struct Manager: View {
         } message: { Text(workspace.error ?? "") }
     }
 
-    private func play(_ device: Device) {
-        if device.type == .virtual {
-            let guest = workspace.guest(for: device)
-            if guest.installed {
-                selected = device.id
-                tab = "Firmware"
-                do { try workspace.startGuest(for: device) }
-                catch { workspace.error = error.localizedDescription }
-                openWindow(value: device.id)
-                return
+    @ViewBuilder private func deviceActions(_ device: Device) -> some View {
+        Button("Rename…", systemImage: "pencil") {
+            newName = device.displayName
+            renameTarget = device
+        }
+        Menu("Upload profile") {
+            let count = device.type == .virtual ? Device.displays.count : Int(fish_panel_count())
+            ForEach(0..<count, id: \.self) { panel in
+                Button {
+                    if var current = workspace.devices.first(where: { $0.id == device.id }) {
+                        current.panel = panel
+                        workspace.update(current)
+                    }
+                } label: {
+                    if panel == device.panel { Label(Device.label(panel), systemImage: "checkmark") }
+                    else { Text(Device.label(panel)) }
+                }
             }
         }
-        openWindow(value: device.id)
+        Divider()
+        Button("Open USB & Flash", systemImage: "cable.connector") {
+            selected = device.id
+            tab = "USB & Flash"
+        }
+        if device.type == .virtual {
+            let guest = workspace.guest(for: device)
+            Button(guest.running ? "Stop QEMU" : "Start QEMU",
+                   systemImage: guest.running ? "stop.fill" : "play.fill") { play(device) }
+                .disabled(guest.installing)
+            if guest.running {
+                Button("Restart QEMU", systemImage: "arrow.clockwise") {
+                    selected = device.id
+                    tab = "USB & Flash"
+                    guest.restart()
+                }
+            }
+        } else {
+            Button("Open aquarium preview") { openWindow(id: "physical-preview", value: device.id) }
+        }
+        Divider()
+        Button("Remove device…", systemImage: "trash", role: .destructive) {
+            removalTarget = device
+        }
+    }
+
+    private func commitRename(_ id: UUID) {
+        let cleaned = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              var current = workspace.devices.first(where: { $0.id == id }),
+              cleaned != current.displayName else { return }
+        current.name = cleaned
+        workspace.update(current)
+    }
+
+    private func removeDevice(_ id: UUID) {
+        guard workspace.remove(id) else { return }
+        if selected == id {
+            selected = workspace.devices.first?.id
+            tab = "Settings"
+        }
+    }
+
+    private func play(_ device: Device) {
+        let guest = workspace.guest(for: device)
+        selected = device.id
+        guard guest.installed else {
+            tab = "Firmware"
+            workspace.error = "Upload a virtual BIN before starting QEMU."
+            return
+        }
+        tab = "USB & Flash"
+        if guest.running {
+            guest.stop()
+        } else {
+            do {
+                try guest.start()
+            } catch { workspace.error = error.localizedDescription }
+        }
     }
 
     private func add(_ kind: DeviceKind) {
@@ -121,148 +208,31 @@ struct Manager: View {
 }
 
 struct DeviceSettings: View {
-    @ObservedObject var workspace: Workspace
     let device: Device
-    @State private var name = ""
+    let serial: Serial
+    @ObservedObject var guest: GuestFirmware
 
     var body: some View {
         Form {
-            Section("Device") {
-                HStack {
-                    TextField("Device name", text: $name)
-                        .onSubmit(rename)
-                    Button("Rename", action: rename)
-                        .disabled(cleanName.isEmpty || cleanName == device.displayName)
-                }
-            }
-            Section("Display") {
-                Picker("Model", selection: Binding(get: { device.panel }, set: {
-                    var next = device
-                    next.panel = $0
-                    workspace.update(next)
-                })) {
-                    let count = device.type == .virtual ? Device.displays.count : Int(fish_panel_count())
-                    ForEach(0..<count, id: \.self) { Text(Device.label($0)).tag($0) }
-                }
-            }
+            BoardSettingsView(serial: device.type == .virtual ? guest.serial : serial,
+                              simulated: device.type == .virtual)
         }
         .formStyle(.grouped)
-        .onAppear { name = device.displayName }
-    }
-
-    private var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private func rename() {
-        guard !cleanName.isEmpty, cleanName != device.displayName else { return }
-        var next = device
-        next.name = cleanName
-        workspace.update(next)
-        name = next.name
     }
 }
 
-private struct DeviceDisplayWindow: View {
-    let workspace: Workspace
-    let device: Device
+private struct GuestPlayButton: View {
     @ObservedObject var guest: GuestFirmware
+    let action: () -> Void
 
     var body: some View {
-        if device.type == .virtual && guest.installed {
-            QEMUWindow(guest: guest)
-        } else {
-            Aquarium(workspace: workspace, device: device, serial: workspace.serial(for: device))
+        Button(action: action) {
+            Image(systemName: guest.running ? "stop.fill" : "play.fill")
         }
-    }
-}
-
-private struct QEMUWindow: View {
-    @ObservedObject var guest: GuestFirmware
-    @ObservedObject private var display: QEMUScreen
-
-    init(guest: GuestFirmware) {
-        self.guest = guest
-        self.display = guest.screen
-    }
-    @State private var holdTask: Task<Void, Never>?
-    @State private var held = false
-    @State private var error: String?
-
-    var body: some View {
-        VStack(spacing: 8) {
-            ZStack {
-                Color.black
-                if let frame = display.frame {
-                    Image(decorative: frame, scale: 1)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                } else {
-                    VStack(spacing: 10) {
-                        if guest.running && guest.hasDisplay && guest.bootIssue == nil { ProgressView() }
-                        Text(guest.bootIssue ?? error ?? (guest.running ?
-                            (guest.hasDisplay ? "Waiting for QEMU display" : "QEMU is running in serial-only mode") : "QEMU stopped"))
-                        if !guest.running {
-                            Button("Start QEMU") {
-                                do { try guest.start(); error = nil }
-                                catch { self.error = error.localizedDescription }
-                            }
-                        }
-                    }
-                    .multilineTextAlignment(.center)
-                    .padding(16)
-                }
-            }
-            .frame(width: 480, height: 480)
-            HStack(spacing: 12) {
-                Button { guest.send("KEY LEFT") } label: { key("chevron.left") }
-                    .buttonStyle(AquariumButtonStyle())
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                    .accessibilityLabel("Left")
-                Button {
-                    if !held { guest.send("KEY OK") }
-                    held = false
-                } label: { key("circle") }
-                    .buttonStyle(AquariumButtonStyle(onPress: trackOK))
-                    .keyboardShortcut(.return, modifiers: [])
-                    .accessibilityLabel("OK")
-                    .accessibilityAction(named: Text("Hold OK")) { guest.send("KEY HOLD") }
-                    .help("Tap to select, or hold to go back.")
-                Button { guest.send("KEY RIGHT") } label: { key("chevron.right") }
-                    .buttonStyle(AquariumButtonStyle())
-                    .keyboardShortcut(.rightArrow, modifiers: [])
-                    .accessibilityLabel("Right")
-            }
-            .disabled(!guest.running)
-            .padding(.bottom, 8)
-        }
-        .background(.black)
-        .foregroundStyle(.white)
-        .environment(\.colorScheme, .dark)
-        .onKeyPress(.escape) {
-            guard guest.running else { return .ignored }
-            guest.send("KEY HOLD")
-            return .handled
-        }
-        .onDisappear {
-            holdTask?.cancel()
-            guest.stop()
-        }
-    }
-
-    private func key(_ symbol: String) -> some View {
-        Image(systemName: symbol).frame(width: 32, height: 32)
-    }
-
-    private func trackOK(_ down: Bool) {
-        holdTask?.cancel()
-        if down {
-            held = false
-            holdTask = Task { @MainActor in
-                do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
-                held = true
-                guest.send("KEY HOLD")
-            }
-        }
+        .buttonStyle(.borderless)
+        .disabled(guest.installing)
+        .accessibilityLabel(guest.running ? "Stop QEMU" : "Play QEMU")
+        .help(guest.running ? "Stop QEMU" : "Start QEMU with serial controls")
     }
 }
 

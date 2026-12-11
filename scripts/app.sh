@@ -17,7 +17,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Fishery</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.5.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -26,5 +26,6 @@ PLIST
 if tool="$(command -v esptool)"; then
     /usr/libexec/PlistBuddy -c "Add :FisheryEsptool string $tool" "$app/Contents/Info.plist"
 fi
+bash scripts/macos/qemu-controls.sh "$app/Contents/MacOS"
 codesign --force --sign - "$app"
 open "$app"

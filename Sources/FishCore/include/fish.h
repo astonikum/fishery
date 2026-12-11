@@ -69,6 +69,8 @@ typedef struct {
     int left, width; // Stable horizontal bounds when the resident layout has already been assigned.
 } FishArrival;
 
+static inline int fish_sand_height(int height) { return height < 100 ? 6 : 10; }
+
 #define FISH_SWIM_SPEED 16.0 // Display pixels per second.
 int fish_passage_margin(const Fish *fish);
 double fish_passage_clearance(const Fish *fish);

@@ -2,10 +2,6 @@ import AppKit
 import Darwin
 import Foundation
 
-final class QEMUScreen: ObservableObject {
-    @Published fileprivate(set) var frame: CGImage?
-}
-
 @MainActor
 final class GuestFirmware: ObservableObject {
     nonisolated static let capacity = 4 * 1024 * 1024
@@ -14,18 +10,15 @@ final class GuestFirmware: ObservableObject {
     @Published private(set) var installed: Bool
     @Published private(set) var running = false
     @Published private(set) var installing = false
-    @Published private(set) var console = ""
-    let screen = QEMUScreen()
-    var frame: CGImage? { screen.frame }
     lazy var serial = Serial(guestSend: { [weak self] line in
         DispatchQueue.main.async { self?.send(line) }
     })
-    @Published private(set) var hasDisplay = false
-    @Published private(set) var bootIssue: String?
-    private var display: QEMUDisplay?
-    private var bootLog = ""
+    var onWindowChange: ((CGRect?) -> Void)?
+    private var diagnosticsBuffer = Data()
+    private var serialSession = UUID()
     private let flash: URL
     private var process: Process?
+    private var restartRequested = false
     private var input: Pipe?
     private var quitObserver: NSObjectProtocol?
 
@@ -36,7 +29,8 @@ final class GuestFirmware: ObservableObject {
 
     private static var emulator: URL? {
         let local = FirmwareImage.buildRoot.appendingPathComponent("esp-qemu/qemu/bin/qemu-system-xtensa").path
-        let paths = [ProcessInfo.processInfo.environment["QEMU_ESP32"],
+        let paths = [Bundle.main.url(forAuxiliaryExecutable: "qemu-system-xtensa")?.path,
+                     ProcessInfo.processInfo.environment["QEMU_ESP32"],
                      Bundle.main.object(forInfoDictionaryKey: "FisheryQEMU") as? String, local,
                      "/opt/homebrew/bin/qemu-system-xtensa", "/usr/local/bin/qemu-system-xtensa"].compactMap { $0 }
         return paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
@@ -72,7 +66,7 @@ final class GuestFirmware: ObservableObject {
             try bytes.write(to: flash, options: .atomic)
         }.value
         self.installed = true
-        append("Installed \(image.name) at \(String(format: "0x%x", offset)).\n")
+        serial.append("Installed \(image.name) at \(String(format: "0x%x", offset)).")
     }
 
     private nonisolated static func template() throws -> Data {
@@ -102,47 +96,46 @@ final class GuestFirmware: ObservableObject {
         return try Data(contentsOf: output)
     }
 
-    func start(headless: Bool = false) throws {
+    func start() throws {
         guard installed, !installing, !running else { return }
         guard let emulator = Self.emulator else {
             throw FirmwareError("Install Espressif QEMU or set QEMU_ESP32 to its executable.")
         }
-        if !headless {
-            let bytes = try Data(contentsOf: flash, options: .mappedIfSafe)
-            let hardwareOnly = Data((FirmwareImage.projectRepository
-                + "/releases/latest/download/fishery-").utf8)
-            if bytes.count >= Self.firstSlot.upperBound,
-               bytes[Self.firstSlot].range(of: hardwareOnly) != nil {
-                let message = "This Fishery BIN targets the physical display. Choose a virtual BIN from GitHub Releases in Firmware."
-                bootIssue = message
-                throw FirmwareError(message)
-            }
-        }
-        let monitor = headless ? nil : try QEMUDisplay()
         let job = Process()
         let output = Pipe()
+        let diagnostics = Pipe()
         let input = Pipe()
+        let session = UUID()
         job.executableURL = emulator
         job.currentDirectoryURL = flash.deletingLastPathComponent()
         job.arguments = ["-machine", "esp32", "-drive", "file=\(flash.lastPathComponent),if=mtd,format=raw",
-                         "-serial", "stdio", "-monitor", "none", "-display", "none"]
-        if let monitor {
-            job.arguments?.append(contentsOf: ["-qmp", "unix:\(monitor.socketPath),server=on,wait=off"])
+                         "-serial", "stdio", "-monitor", "none", "-display", "sdl,show-cursor=on"]
+        if let rom = Bundle.main.url(forResource: "qemu", withExtension: nil) {
+            job.arguments?.append(contentsOf: ["-L", rom.path])
         }
         job.standardOutput = output
-        job.standardError = output
+        job.standardError = diagnostics
         job.standardInput = input
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
+            let bytes = handle.availableData
+            if bytes.isEmpty {
                 handle.readabilityHandler = nil
             } else {
-                let text = String(decoding: data, as: UTF8.self)
                 DispatchQueue.main.async {
-                    guard let self, self.running else { return }
-                    self.serial.receiveGuest(data)
-                    self.append(text)
+                    guard let self, self.process != nil, self.serialSession == session else { return }
+                    self.serial.receiveGuest(bytes)
+                }
+            }
+        }
+        diagnostics.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let bytes = handle.availableData
+            if bytes.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                DispatchQueue.main.async {
+                    guard let self, self.process != nil, self.serialSession == session else { return }
+                    self.receiveDiagnostics(bytes)
                 }
             }
         }
@@ -151,67 +144,82 @@ final class GuestFirmware: ObservableObject {
                 guard let self, self.process === job else { return }
                 self.process = nil
                 self.input = nil
+                self.onWindowChange?(nil)
                 self.serial.guestStopped()
-                self.display?.stop()
-                self.display = nil
-                self.hasDisplay = false
                 if let observer = self.quitObserver { NotificationCenter.default.removeObserver(observer) }
                 self.quitObserver = nil
                 self.running = false
-                self.append("\nQEMU exited (\(job.terminationStatus)).\n")
+                self.serial.append("QEMU exited (\(job.terminationStatus)).")
+                if self.restartRequested {
+                    self.restartRequested = false
+                    do { try self.start() }
+                    catch { self.serial.append("QEMU restart failed. " + error.localizedDescription) }
+                }
             }
         }
         do {
-            screen.frame = nil
-            bootIssue = nil
-            bootLog = ""
             try job.run()
             self.input = input
             process = job
-            display = monitor
-            hasDisplay = monitor != nil
-            monitor?.start { [weak self, weak job] image in
-                DispatchQueue.main.async {
-                    guard let self, self.process === job else { return }
-                    self.screen.frame = image
-                }
-            }
+            diagnosticsBuffer.removeAll()
+            serialSession = session
             quitObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-            ) { [weak job, weak monitor] _ in
-                monitor?.stop()
+            ) { [weak job] _ in
                 if job?.isRunning == true { job?.terminate() }
             }
             running = true
+            serial.guestStarted()
         } catch {
-            monitor?.stop()
             output.fileHandleForReading.readabilityHandler = nil
+            diagnostics.fileHandleForReading.readabilityHandler = nil
             throw error
         }
     }
 
-    func stop() { process?.terminate() }
-
-    func send(_ line: String) {
-        guard running, let input, !line.isEmpty else { return }
-        do { try input.fileHandleForWriting.write(contentsOf: Data((line + "\r\n").utf8)) }
-        catch { append(error.localizedDescription + "\n") }
-    }
-
-    private func append(_ text: String) {
-        console = String((console + text).suffix(256 * 1024))
-        bootLog = String((bootLog + text).suffix(6000))
-        if bootLog.contains("READY FISHERY/1") {
-            bootIssue = nil
-        } else if bootLog.contains("No bootable app partitions") || bootLog.contains("invalid header: 0xffffffff") {
-            bootIssue = "QEMU could not find a bootable app. Check the image type and flash address."
-        } else if bootLog.contains("abort() was called") || bootLog.contains("Guru Meditation Error") {
-            bootIssue = "The firmware crashed in QEMU. See the serial console for the error."
+    // SDL reports host clicks on stderr. Only the serial port talks to the guest.
+    private func receiveDiagnostics(_ bytes: Data) {
+        diagnosticsBuffer.append(bytes)
+        while let end = diagnosticsBuffer.firstIndex(of: 10) {
+            let line = String(decoding: diagnosticsBuffer[..<end], as: UTF8.self)
+            diagnosticsBuffer.removeSubrange(...end)
+            if line.hasPrefix("FISHERY_WINDOW ") {
+                let values = line.split(separator: " ").dropFirst().compactMap { Int($0) }
+                if values.count == 4, values[2] > 0, values[3] > 0 {
+                    onWindowChange?(CGRect(x: values[0], y: values[1], width: values[2], height: values[3]))
+                } else {
+                    onWindowChange?(nil)
+                }
+            } else if let key = ["LEFT", "OK", "RIGHT", "HOLD"].first(where: { line == "FISHERY_BUTTON " + $0 }) {
+                serial.sendCommand("KEY " + key)
+            } else {
+                serial.append("QEMU: " + line)
+            }
+        }
+        if diagnosticsBuffer.count > 8192 {
+            serial.append("QEMU: " + String(decoding: diagnosticsBuffer, as: UTF8.self))
+            diagnosticsBuffer.removeAll()
         }
     }
 
+    func restart() {
+        guard let process else { return }
+        restartRequested = true
+        if process.isRunning { process.terminate() }
+    }
+
+    func stop() {
+        restartRequested = false
+        if process?.isRunning == true { process?.terminate() }
+    }
+
+    private func send(_ line: String) {
+        guard running, let input, !line.isEmpty else { return }
+        do { try input.fileHandleForWriting.write(contentsOf: Data((line + "\r\n").utf8)) }
+        catch { serial.append(error.localizedDescription) }
+    }
+
     deinit {
-        display?.stop()
         if let quitObserver { NotificationCenter.default.removeObserver(quitObserver) }
         if process?.isRunning == true { process?.terminate() }
     }

@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "update.c" "radio.c" "../../Sources/FishCore/fish.c" "../../Sources/FishCore/aquarium.c"
+idf_component_register(SRCS "main.c" "update.c" "radio.c" "settings.c" "../../Sources/FishCore/fish.c" "../../Sources/FishCore/aquarium.c"
     INCLUDE_DIRS "../../Sources/FishCore/include"
     REQUIRES esp_lcd esp_driver_spi esp_driver_gpio esp_driver_uart nvs_flash esp_timer esp_adc bootloader_support esp_app_format
              esp_wifi esp_event esp_netif esp_https_ota app_update mbedtls)

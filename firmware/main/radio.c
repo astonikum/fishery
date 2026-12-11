@@ -68,10 +68,14 @@ bool radio_open(const uint8_t *mac, const uint8_t *key)
 {
     if (opened || !update_prepare_network()) return false;
     if (!received) received = xQueueCreate(8, sizeof(RadioPacket));
-    if (!received || esp_wifi_start() != ESP_OK) return false;
+    if (!received || esp_wifi_start() != ESP_OK) {
+        update_release_network();
+        return false;
+    }
     if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK ||
         esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE) != ESP_OK || esp_now_init() != ESP_OK) {
         esp_wifi_stop();
+        update_release_network();
         return false;
     }
     memcpy(peer, mac, RADIO_MAC);
@@ -83,6 +87,7 @@ bool radio_open(const uint8_t *mac, const uint8_t *key)
         esp_now_register_recv_cb(receive) != ESP_OK) {
         esp_now_deinit();
         esp_wifi_stop();
+        update_release_network();
         return false;
     }
     return opened = true;
@@ -93,6 +98,7 @@ void radio_close(void)
     if (!opened) return;
     esp_now_deinit();
     esp_wifi_stop();
+    update_release_network();
     opened = false;
 }
 

@@ -706,7 +706,7 @@ static void swim_areas(const Tank *tank, SwimArea water, SwimArea areas[FISH_MAX
 
 void fish_assign_routes(const Tank *tank, int width, int height, FishArrival *routes)
 {
-    int bed = height < 100 ? 3 : 5;
+    int bed = fish_sand_height(height);
     SwimArea water = {0, 0, width, height - bed}, areas[FISH_MAX];
     swim_areas(tank, water, areas, NULL);
     for (int i = 0; i < tank->count; ++i) {
@@ -909,7 +909,7 @@ double fish_passage_wait(const Tank *tank, int index, int width, int height, int
                          const FishArrival *arrivals, bool approaching_only, int *y)
 {
     if (index < 0 || index >= tank->count) return -1;
-    int bed = height < 100 ? 3 : 5;
+    int bed = fish_sand_height(height);
     SwimArea water = {0, 0, width, height - bed}, areas[FISH_MAX];
     swim_areas(tank, water, areas, arrivals);
     const Fish *fish = &tank->items[index];
@@ -981,7 +981,7 @@ static void render_swim(const Tank *tank, int width, int height, int first_row, 
 {
     memset(pixels, 0, (size_t)width * rows * sizeof(*pixels));
     Surface surface = {width, first_row, first_row + rows, pixels, NULL, height};
-    int bed = ambient ? (height < 100 ? 3 : 5) : 0;
+    int bed = ambient ? fish_sand_height(height) : 0;
     bool solo = count == 1 && passages[0].solo;
     if (ambient && !solo) {
         sand_and_bubbles(surface, height, bed, seconds);

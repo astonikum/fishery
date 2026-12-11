@@ -209,6 +209,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var snapshots: [UUID: String] = [:]
     @Published var error: String?
     private var connections: [UUID: Serial] = [:]
+    private var guestFrames: [UUID: CGRect] = [:]
     private var guests: [UUID: GuestFirmware] = [:]
     @Published private(set) var menus: [UUID: FishUI] = [:]
     let startedAt = ProcessInfo.processInfo.systemUptime
@@ -328,6 +329,43 @@ final class Workspace: ObservableObject {
         }
     }
 
+    @MainActor
+    func remove(_ id: UUID) -> Bool {
+        guard devices.contains(where: { $0.id == id }) else { return false }
+        let connection = connections[id]
+        let guest = guests[id]
+        let preview = canvases[id]?.view?.window
+        guard connection?.flashing != true, connection?.pending != true,
+              guest?.installing != true, guest?.serial.pending != true else {
+            error = "Wait for the current serial operation or firmware upload to finish."
+            return false
+        }
+        do {
+            try flushTransfer()
+            try writeIndex(devices.filter { $0.id != id })
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+
+        guest?.stop()
+        connection?.detachDevice()
+        preview?.close()
+        guestFrames.removeValue(forKey: id)
+        guests.removeValue(forKey: id)
+        connections.removeValue(forKey: id)
+        canvases.removeValue(forKey: id)
+        snapshots.removeValue(forKey: id)
+        menus.removeValue(forKey: id)
+        arrivals.removeValue(forKey: id)
+        routePanels.removeValue(forKey: id)
+        portals.removeValue(forKey: id)
+        radioPairs = radioPairs.filter { $0.key.left != id && $0.key.right != id }
+        crossings.removeAll { $0.involves(id) }
+        retreats.removeAll { $0.id == id }
+        return true
+    }
+
     @discardableResult
     func press(_ key: AquariumKey, on id: UUID) -> Bool {
         guard var menu = menus[id] else { return false }
@@ -383,22 +421,21 @@ final class Workspace: ObservableObject {
         if let guest = guests[device.id] { return guest }
         let flash = folder.appendingPathComponent(device.id.uuidString + ".esp32.flash")
         let guest = GuestFirmware(flash: flash)
+        if device.type == .virtual {
+            let id = device.id
+            guest.onWindowChange = { [weak self] frame in self?.guestFrames[id] = frame }
+            connections[id] = guest.serial
+        }
         guests[device.id] = guest
         return guest
     }
 
     @MainActor
-    func startGuest(for device: Device, headless: Bool = false) throws {
-        try guest(for: device).start(headless: headless)
-    }
-
     func serial(for device: Device) -> Serial {
-        let id = device.id
-        if let existing = connections[id] { return existing }
-        let serial = device.type == .virtual ? Serial { [weak self] in
-            self?.virtualCommand($0, on: id) ?? "ERR STORAGE_UNAVAILABLE"
-        } : Serial()
-        connections[id] = serial
+        if device.type == .virtual { return guest(for: device).serial }
+        if let existing = connections[device.id] { return existing }
+        let serial = Serial()
+        connections[device.id] = serial
         return serial
     }
 
@@ -501,6 +538,10 @@ final class Workspace: ObservableObject {
                   !window.isMiniaturized, !view.bounds.isEmpty else { return nil }
             return (window.convertToScreen(view.convert(view.bounds, to: nil)), window.frame)
         }
+        return adjacentWindows(visible)
+    }
+
+    private func adjacentWindows(_ visible: [UUID: (canvas: CGRect, frame: CGRect)]) -> ([UUID: CGRect], Set<Seam>) {
         let onScreen = visible.mapValues(\.canvas)
         let ordered = visible.sorted { $0.value.frame.midX < $1.value.frame.midX }
         var seams: Set<Seam> = []
@@ -537,9 +578,18 @@ final class Workspace: ObservableObject {
         return false
     }
 
+    private func peerAddress(_ id: UUID) -> String? {
+        guard let mac = connections[id]?.radioAddress else { return nil }
+        // All QEMU builds report 02:00:00:00:00:01. Use a stable local
+        // address so the transfer journal can identify the peer after restart.
+        guard guestFrames[id] != nil else { return mac }
+        return "06" + id.uuidString.suffix(10).lowercased()
+    }
+
     private func connectRadios(at seams: Set<Seam>, frames: [UUID: CGRect]) {
         var pairs: [Seam: (left: String, right: String, commands: [UUID: String])] = [:]
         var commands: [UUID: String] = [:]
+        var ranges: [UUID: Range<Int>] = [:]
         let ordered = seams.sorted {
             let first = radioPairs[$0] != nil, second = radioPairs[$1] != nil
             if first != second { return first }
@@ -548,11 +598,17 @@ final class Workspace: ObservableObject {
         for seam in ordered {
             guard commands[seam.left] == nil, commands[seam.right] == nil,
                   let a = frames[seam.left], let b = frames[seam.right] else { continue }
-            let leftAddress = connections[seam.left]?.radioAddress
-            let rightAddress = connections[seam.right]?.radioAddress
-            let bottom = max(waterBottom(a), waterBottom(b))
+            let leftAddress = peerAddress(seam.left)
+            let rightAddress = peerAddress(seam.right)
+            let bottom = max(a.minY, b.minY)
             let top = min(a.maxY, b.maxY)
             guard top > bottom else { continue }
+            // Scale each half independently. The screens may have different sizes.
+            for (id, frame) in [(seam.left, a), (seam.right, b)] {
+                let start = Int((1000 * (frame.maxY - top) / frame.height).rounded())
+                let end = Int((1000 * (frame.maxY - bottom) / frame.height).rounded())
+                ranges[id] = start..<end
+            }
             if let pair = radioPairs[seam], leftAddress == nil || pair.left == leftAddress,
                rightAddress == nil || pair.right == rightAddress {
                 pairs[seam] = pair
@@ -570,13 +626,22 @@ final class Workspace: ObservableObject {
             commands.merge(link) { current, _ in current }
         }
         radioPairs = pairs
-        for (id, connection) in connections { connection.updatePortal(commands[id]) }
+        for (id, connection) in connections {
+            connection.simulatedPeer = nil
+            connection.updatePortal(commands[id], range: ranges[id])
+        }
+        for seam in pairs.keys where guestFrames[seam.left] != nil {
+            connections[seam.left]?.simulatedPeer = connections[seam.right]
+            connections[seam.right]?.simulatedPeer = connections[seam.left]
+        }
     }
 
     private func checkProximity() {
         let now = ProcessInfo.processInfo.systemUptime - startedAt
         let (onScreen, seams) = connectionsOnScreen()
-        connectRadios(at: seams, frames: onScreen)
+        // Keep QEMU out of the legacy local snapshot animation and USB radio pairs.
+        let (_, guestSeams) = adjacentWindows(guestFrames.mapValues { ($0, $0) })
+        connectRadios(at: seams.union(guestSeams), frames: onScreen.merging(guestFrames) { _, guest in guest })
         var portalsAtSeams: [UUID: [AquariumPortal]] = [:]
         for seam in seams where (menus[seam.left] != nil && menus[seam.right] != nil) || radioPairs[seam] != nil {
             guard let left = onScreen[seam.left], let right = onScreen[seam.right] else { continue }
@@ -684,7 +749,7 @@ final class Workspace: ObservableObject {
     }
 
     private func waterBottom(_ frame: CGRect) -> CGFloat {
-        let sand: CGFloat = frame.height / aquariumZoom < 100 ? 3 : 5
+        let sand = CGFloat(fish_sand_height(Int32(frame.height / aquariumZoom)))
         return frame.minY + sand * aquariumZoom
     }
 
