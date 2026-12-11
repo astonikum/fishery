@@ -805,6 +805,7 @@ static esp_lcd_panel_handle_t init_display(FishPanel display)
 }
 #else
 // Register layout of the Espressif QEMU RGB framebuffer.
+enum { QEMU_BAND_ROWS = 64 };
 static volatile uint32_t *const lcd = (void *)0x21000000;
 static uint32_t *const framebuffer = (void *)0x20000000;
 
@@ -819,8 +820,8 @@ static void init_virtual_display(FishPanel display)
 static void refresh_virtual_display(FishPanel display, double now, double time, uint16_t *pixels)
 {
     if (lcd[5]) return;
-    for (int y = 0; y < display.height; y += LCD_BAND_ROWS) {
-        int rows = display.height - y < LCD_BAND_ROWS ? display.height - y : LCD_BAND_ROWS;
+    for (int y = 0; y < display.height; y += QEMU_BAND_ROWS) {
+        int rows = display.height - y < QEMU_BAND_ROWS ? display.height - y : QEMU_BAND_ROWS;
         render_band(display, y, rows, now, time, pixels);
         uint32_t *target = framebuffer + y * display.width;
         for (int i = 0; i < display.width * rows; ++i) {
@@ -881,7 +882,12 @@ void app_main(void)
 #elif FISH_BATTERY
     init_battery();
 #endif
-    uint16_t *pixels = heap_caps_malloc(display.width * LCD_BAND_ROWS * sizeof(*pixels), MALLOC_CAP_DMA);
+#ifdef FISH_QEMU
+    const int band_rows = QEMU_BAND_ROWS;
+#else
+    const int band_rows = LCD_BAND_ROWS;
+#endif
+    uint16_t *pixels = heap_caps_malloc(display.width * band_rows * sizeof(*pixels), MALLOC_CAP_DMA);
     configASSERT(pixels);
     playback_origin = esp_timer_get_time();
     if (storage_ready) update_confirm_boot();
