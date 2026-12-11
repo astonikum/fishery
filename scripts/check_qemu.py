@@ -53,7 +53,7 @@ def wait_line(port, prefix):
     raise AssertionError(f"Expected {prefix!r}. Recent UART: {recent[-90:]}")
 
 
-def boot(folder, flash, phase, previous=None, previous_uuid=None):
+def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=None):
     uart = folder / f"uart-{phase}"
     qmp = folder / f"qmp-{phase}"
     command = [qemu, "-machine", "esp32", "-drive", f"file={flash},if=mtd,format=raw",
@@ -82,14 +82,33 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None):
                         assert f"FISH={index} " in state, state
 
                 device = request("DEVICE", "DEVICE ")
-                match = re.fullmatch(r"DEVICE FW=0\.3\.0 UUID=([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) USED=(\d+) FREE=(\d+)", device)
+                match = re.fullmatch(r"DEVICE FW=0\.4\.0 UUID=([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) USED=(\d+) FREE=(\d+)", device)
                 assert match, device
                 uuid, used, free = match.groups()
                 assert int(used) > 0 and int(free) > int(used)
+                radio_link = "RADIO_LINK RIGHT 40 020000000002 " + "12" * 16
+                def packet(kind):
+                    return bytes.fromhex(wait_line(port, f"AIR TX {ord(kind):02x}")[7:])
+                def inject(data):
+                    assert request("AIR RX " + data.hex(), "OK AIR") == "OK AIR"
+                def with_kind(data, kind):
+                    return bytes([ord(kind)]) + data[1:]
+
                 if previous is not None:
                     assert snapshot == previous
                     assert uuid == previous_uuid
                     screen("AQUARIUM", "RU")
+                    sent, pending = saved_packets
+                    assert request(radio_link, "PORTAL ") == "PORTAL LINKED"
+                    assert packet("F") == pending  # Same transaction survives reboot.
+                    inject(with_kind(pending, "A"))
+                    wait_line(port, "PORTAL CHANGED")
+                    fishes, decor = previous.split(":")
+                    removed = fishes[:-25] + ":" + decor
+                    assert request("GET", "FISH1") == removed
+                    inject(sent)
+                    assert packet("A") == with_kind(sent, "A")
+                    assert request("GET", "FISH1") == removed  # A replay cannot resurrect a fish.
                     return
                 assert len(snapshot) == 155
                 screen("AQUARIUM")
@@ -204,7 +223,36 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None):
                         time.sleep(0.05)
                     else:
                         raise AssertionError("RGB framebuffer has no fish pixels")
-                return next_text, uuid
+                assert request("RADIO", "RADIO ") == "RADIO 020000000001"
+                assert request(radio_link, "PORTAL ") == "PORTAL LINKED"
+                assert request("SEND 1", "OK ") == "OK SENDING"
+                sent = packet("F")
+                assert sent[-25:].decode() == next_text[5:30]
+                assert request("GET", "FISH1") == next_text  # Transmission alone cannot remove it.
+                incorrect = bytes([ord("A"), sent[1] ^ 1]) + sent[2:]
+                inject(incorrect)
+                assert request("GET", "FISH1") == next_text
+                inject(with_kind(sent, "A"))
+                wait_line(port, "PORTAL CHANGED")
+                fishes, decor = next_text.split(":")
+                without = "FISH1" + fishes[30:]
+                assert request("GET", "FISH1") == without + ":" + decor
+                inject(sent)
+                assert packet("A") == with_kind(sent, "A")
+                wait_line(port, "PORTAL CHANGED")
+                next_text = without + sent[-25:].decode() + ":" + decor
+                inject(sent)
+                assert packet("A") == with_kind(sent, "A")
+                assert request("GET", "FISH1") == next_text
+
+                # Stand still long enough for the arrival, then start a second departure.
+                time.sleep((int(sent[-25 + 4:-25 + 6], 16) // 2 + 8) / 8 + 0.2)
+                assert request(f"SEND {(len(without) - 5) // 25 + 1}", "OK ") == "OK SENDING"
+                pending = packet("F")
+                assert pending[1:9] != sent[1:9]
+                assert request("RADIO_UNLINK", "PORTAL ") == "PORTAL CLOSED"
+                assert request("GET", "FISH1") == next_text
+                return next_text, uuid, (sent, pending)
         finally:
             process.kill()
 
@@ -214,6 +262,6 @@ with tempfile.TemporaryDirectory(prefix="fishery-", dir="/tmp") as name:
     flash = folder / "flash.bin"
     subprocess.run([esptool, "--chip", "esp32", "merge-bin", "--fill-flash-size", "4MB",
                     "-o", str(flash), "@flash_args"], cwd=firmware, check=True)
-    saved, uuid = boot(folder, flash, "before")
-    boot(folder, flash, "after", saved, uuid)
-    print("ESP32 display, menu controls, serial fish transfer, and flash/language/decor/UUID persistence passed")
+    saved, uuid, packets = boot(folder, flash, "before")
+    boot(folder, flash, "after", saved, uuid, packets)
+    print("ESP32 display, menu controls, serial controls, radio transaction replay, and flash persistence passed")

@@ -209,12 +209,14 @@ final class Workspace: ObservableObject {
     @Published private(set) var snapshots: [UUID: String] = [:]
     @Published var error: String?
     private var connections: [UUID: Serial] = [:]
+    private var guests: [UUID: GuestFirmware] = [:]
     @Published private(set) var menus: [UUID: FishUI] = [:]
     let startedAt = ProcessInfo.processInfo.systemUptime
     private let folder: URL
     private var index: URL { folder.appendingPathComponent("devices.json") }
     private var journal: URL { folder.appendingPathComponent("transfer.json") }
     private var canvases: [UUID: CanvasReference] = [:]
+    private var radioPairs: [Seam: (left: String, right: String, commands: [UUID: String])] = [:]
     @Published private var crossings: [Crossing] = []
     @Published private var retreats: [Retreat] = []
     private var arrivals: [UUID: [String: FishArrival]] = [:]
@@ -235,7 +237,7 @@ final class Workspace: ObservableObject {
                 }
                 devices = saved
                 for device in devices where device.type == .virtual {
-                    menus[device.id] = fish_ui_init(device.russian == true ? FISH_RU : FISH_EN)
+                    menus[device.id] = virtualMenu(device)
                     do {
                         let text = try String(contentsOf: flash(device.id), encoding: .utf8)
                         guard Collection.decode(text) != nil else { throw CocoaError(.fileReadCorruptFile) }
@@ -256,6 +258,18 @@ final class Workspace: ObservableObject {
     }
 
     deinit { proximityTimer?.invalidate() }
+
+    private func virtualMenu(_ device: Device) -> FishUI {
+        var menu = fish_ui_init(device.russian == true ? FISH_RU : FISH_EN)
+        menu.virtual_device = true
+        menu.update = FISH_UPDATE_IDLE
+        return menu
+    }
+
+    func virtualFlashUsage(_ id: UUID) -> (used: Int32, free: Int32) {
+        guard let bytes = snapshots[id]?.utf8.count else { return (-1, -1) }
+        return (Int32(bytes), Int32(max(0, Int(FISH_SNAPSHOT_CAP) - 1 - bytes)))
+    }
 
     private func flash(_ id: UUID) -> URL {
         folder.appendingPathComponent(id.uuidString + ".flash")
@@ -296,7 +310,7 @@ final class Workspace: ObservableObject {
                     Collection.addingFish(to: text)
                 }
                 try writeSnapshot(text, on: device.id)
-                menus[device.id] = fish_ui_init(device.russian == true ? FISH_RU : FISH_EN)
+                menus[device.id] = virtualMenu(device)
             }
             try writeIndex(devices + [device])
             return device.id
@@ -334,6 +348,23 @@ final class Workspace: ObservableObject {
                 guard let index = next.firstIndex(where: { $0.id == id }) else { return false }
                 next[index].russian = menu.language == FISH_RU
                 try writeIndex(next)
+            } else if change == FISH_UI_UPDATE {
+                if menu.update == FISH_UPDATE_AVAILABLE {
+                    if let release = URL(string: FirmwareImage.projectRepository + "/releases/latest") {
+                        NSWorkspace.shared.open(release)
+                    }
+                } else {
+                    menu.update = FISH_UPDATE_CHECKING
+                    Task { @MainActor [weak self] in
+                        do {
+                            let latest = try await FirmwareImage.latestProjectVersion()
+                            let newer = latest.compare(FirmwareImage.builtInVersion, options: .numeric) == .orderedDescending
+                            self?.menus[id]?.update = newer ? FISH_UPDATE_AVAILABLE : FISH_UPDATE_CURRENT
+                        } catch {
+                            self?.menus[id]?.update = FISH_UPDATE_FAILED
+                        }
+                    }
+                }
             } else if change == FISH_UI_TRANSPORT {
                 if !transportFish(Int(menu.fish), from: id, now: now - startedAt) {
                     menu.transport_failed_until = now + 1.5
@@ -345,6 +376,20 @@ final class Workspace: ObservableObject {
             self.error = error.localizedDescription
             return false
         }
+    }
+
+    @MainActor
+    func guest(for device: Device) -> GuestFirmware {
+        if let guest = guests[device.id] { return guest }
+        let flash = folder.appendingPathComponent(device.id.uuidString + ".esp32.flash")
+        let guest = GuestFirmware(flash: flash)
+        guests[device.id] = guest
+        return guest
+    }
+
+    @MainActor
+    func startGuest(for device: Device, headless: Bool = false) throws {
+        try guest(for: device).start(headless: headless)
     }
 
     func serial(for device: Device) -> Serial {
@@ -361,12 +406,15 @@ final class Workspace: ObservableObject {
         let command = line.split(separator: " ").map(String.init)
         switch command.first {
         case "HELP" where command.count == 1:
-            return "OK INFO, UI, GET, PUT <base> <next>, KEY LEFT|OK|RIGHT|HOLD, HELP"
+            return "OK INFO, DEVICE, UI, GET, PUT <base> <next>, KEY LEFT|OK|RIGHT|HOLD, HELP"
         case "INFO" where command.count == 1:
             guard let device = devices.first(where: { $0.id == id }) else { return "ERR DEVICE" }
             let display = Device.displays[device.panel].1
             let status = snapshots[id] == nil ? "ERROR" : "OK"
             return "INFO FISHERY/1 VIRTUAL \(display.width)x\(display.height) FLASH=\(status)"
+        case "DEVICE" where command.count == 1:
+            let usage = virtualFlashUsage(id)
+            return "DEVICE FW=\(FirmwareImage.builtInVersion) UUID=\(id.uuidString.lowercased()) USED=\(usage.used) FREE=\(usage.free)"
         case "UI" where command.count == 1:
             guard let menu = menus[id] else { return "ERR DEVICE" }
             let screen = String(cString: fish_ui_screen_name(menu.screen))
@@ -489,11 +537,48 @@ final class Workspace: ObservableObject {
         return false
     }
 
+    private func connectRadios(at seams: Set<Seam>, frames: [UUID: CGRect]) {
+        var pairs: [Seam: (left: String, right: String, commands: [UUID: String])] = [:]
+        var commands: [UUID: String] = [:]
+        let ordered = seams.sorted {
+            let first = radioPairs[$0] != nil, second = radioPairs[$1] != nil
+            if first != second { return first }
+            return ($0.left.uuidString, $0.right.uuidString) < ($1.left.uuidString, $1.right.uuidString)
+        }
+        for seam in ordered {
+            guard commands[seam.left] == nil, commands[seam.right] == nil,
+                  let a = frames[seam.left], let b = frames[seam.right] else { continue }
+            let leftAddress = connections[seam.left]?.radioAddress
+            let rightAddress = connections[seam.right]?.radioAddress
+            let bottom = max(waterBottom(a), waterBottom(b))
+            let top = min(a.maxY, b.maxY)
+            guard top > bottom else { continue }
+            if let pair = radioPairs[seam], leftAddress == nil || pair.left == leftAddress,
+               rightAddress == nil || pair.right == rightAddress {
+                pairs[seam] = pair
+                commands.merge(pair.commands) { current, _ in current }
+                continue
+            }
+            guard let left = leftAddress, let right = rightAddress, left != right else { continue }
+            let key = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+            let center = (top + bottom) / 2
+            let rowA = Int((100 * (a.maxY - center) / a.height).rounded())
+            let rowB = Int((100 * (b.maxY - center) / b.height).rounded())
+            let link = [seam.left: "RADIO_LINK RIGHT \(rowA) \(right) \(key)",
+                        seam.right: "RADIO_LINK LEFT \(rowB) \(left) \(key)"]
+            pairs[seam] = (left, right, link)
+            commands.merge(link) { current, _ in current }
+        }
+        radioPairs = pairs
+        for (id, connection) in connections { connection.updatePortal(commands[id]) }
+    }
+
     private func checkProximity() {
         let now = ProcessInfo.processInfo.systemUptime - startedAt
         let (onScreen, seams) = connectionsOnScreen()
+        connectRadios(at: seams, frames: onScreen)
         var portalsAtSeams: [UUID: [AquariumPortal]] = [:]
-        for seam in seams {
+        for seam in seams where (menus[seam.left] != nil && menus[seam.right] != nil) || radioPairs[seam] != nil {
             guard let left = onScreen[seam.left], let right = onScreen[seam.right] else { continue }
             let bottom = max(waterBottom(left), waterBottom(right))
             let top = min(left.maxY, right.maxY)

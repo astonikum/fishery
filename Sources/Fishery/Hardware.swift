@@ -1,13 +1,27 @@
 import FishCore
 import SwiftUI
 
+struct DeviceFlashView: View {
+    let device: Device
+    let serial: Serial
+    @ObservedObject var guest: GuestFirmware
+
+    var body: some View {
+        let qemu = device.type == .virtual && guest.installed
+        Hardware(device: device, serial: qemu ? guest.serial : serial, qemu: qemu).id(qemu)
+    }
+}
+
 struct Hardware: View {
     let device: Device
     @ObservedObject var serial: Serial
+    var qemu = false
     @State private var ports = Serial.ports()
     @State private var writing = false
     @State private var uploading = false
     @State private var command = ""
+    private enum ConsoleMode: Hashable { case raw, hex, activity }
+    @State private var consoleMode = ConsoleMode.raw
     @State private var selected: String?
 
     private var draft: String { serial.draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -34,10 +48,11 @@ struct Hardware: View {
             }
         }
         .onAppear {
-            if device.type == .virtual && (serial.draft.isEmpty || serial.draft == serial.snapshot) {
+            if device.type == .virtual && !qemu && (serial.draft.isEmpty || serial.draft == serial.snapshot) {
                 if serial.info.isEmpty { serial.sendCommand("INFO") }
                 serial.readSnapshot()
             }
+            if device.type == .virtual && !qemu { serial.sendCommand("DEVICE") }
         }
         .confirmationDialog("Write the collection to flash?", isPresented: $writing, titleVisibility: .visible) {
             Button("Write", role: .destructive) { serial.writeSnapshot(draft) }
@@ -60,6 +75,12 @@ struct Hardware: View {
             } label: { Label("Refresh ports", systemImage: "arrow.clockwise") }
             .labelStyle(.iconOnly)
             .disabled(serial.connected || serial.flashing)
+            Picker("Baud", selection: $serial.baudRate) {
+                ForEach([9600, 19200, 38400, 57600, 74880, 115200, 230400, 460800, 921600], id: \.self) {
+                    Text(String($0)).tag($0)
+                }
+            }
+            .disabled(serial.connected || serial.flashing)
             Button(serial.connected ? "Disconnect" : "Connect") {
                 if serial.connected { serial.disconnect() } else { serial.connect(serial.path) }
             }
@@ -74,9 +95,22 @@ struct Hardware: View {
     private var flashReader: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Label("Flash Memory", systemImage: "externaldrive").font(.headline)
+                Label(qemu ? "QEMU Flash Memory" : "Flash Memory", systemImage: "externaldrive").font(.headline)
                 Spacer()
                 Text("FISH1").font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
+            if qemu && !serial.connected {
+                Text("Start QEMU from the sidebar. Firmware supporting Fishery serial commands can read and write this flash.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let report = serial.deviceReport {
+                let storage = report.used >= 0 && report.free >= 0
+                    ? "Flash  \(report.used) B used · \(report.free) B available" : "Flash status unavailable"
+                Text("FW \(report.version) · \(storage)")
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                if report.uuid != "-" {
+                    Text("UUID \(report.uuid)").font(.caption.monospaced()).textSelection(.enabled)
+                }
             }
             TextEditor(text: $serial.draft)
                 .font(.system(.caption, design: .monospaced))
@@ -107,10 +141,28 @@ struct Hardware: View {
 
     private var console: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label("Serial Console", systemImage: "terminal").font(.headline)
+            HStack {
+                Label(qemu ? "QEMU Serial" : device.type == .virtual ? "Simulated Serial" : "Serial Console", systemImage: "terminal")
+                    .font(.headline)
+                Spacer()
+                Picker("Serial output", selection: $consoleMode) {
+                    Text("Raw RX").tag(ConsoleMode.raw)
+                    Text("Hex RX").tag(ConsoleMode.hex)
+                    Text("Activity").tag(ConsoleMode.activity)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                if consoleMode != .activity { Button("Clear") { serial.clearReceived() } }
+            }
+            let consoleText = switch consoleMode {
+            case .raw: serial.receivedText
+            case .hex: serial.receivedHex
+            case .activity: serial.log.joined(separator: "\n")
+            }
             ScrollViewReader { reader in
                 ScrollView {
-                    Text(serial.log.joined(separator: "\n"))
+                    Text(verbatim: consoleText)
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -119,7 +171,7 @@ struct Hardware: View {
                 }
                 .background(.black.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
                 .onAppear { reader.scrollTo("end", anchor: .bottom) }
-                .onChange(of: serial.log) { _, _ in reader.scrollTo("end", anchor: .bottom) }
+                .onChange(of: consoleText) { _, _ in reader.scrollTo("end", anchor: .bottom) }
             }
             HStack {
                 TextField("Command, e.g. HELP", text: $command)

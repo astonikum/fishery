@@ -1,6 +1,7 @@
 #include "update.h"
 
 #ifdef FISH_QEMU
+bool update_prepare_network(void) { return false; }
 FishUpdate update_status(void) { return FISH_UPDATE_UNAVAILABLE; }
 void update_request(nvs_handle_t flash) { (void)flash; }
 bool update_wifi_config(nvs_handle_t flash, const char *input) { (void)flash; (void)input; return false; }
@@ -97,6 +98,12 @@ static esp_err_t init_network(void)
     if (err == ESP_OK) err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, network_event, NULL);
     network_initialized = err == ESP_OK;
     return err;
+}
+
+bool update_prepare_network(void)
+{
+    FishUpdate state = update_status();
+    return state != FISH_UPDATE_CHECKING && state != FISH_UPDATE_INSTALLING && init_network() == ESP_OK;
 }
 
 static bool newer(const char *candidate, const char *current)

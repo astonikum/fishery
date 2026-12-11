@@ -523,10 +523,12 @@ static void device(MenuSurface s, const FishUI *ui, int height, const char *vers
     snprintf(info, sizeof(info), "FW %s", version);
     centered(s, center, 13, info, 1, WHITE);
 
-    if (ui->flash_used >= 0) {
+    if (ui->virtual_device && ui->flash_used >= 0 && ui->flash_free >= 0) {
+        snprintf(info, sizeof(info), "FLASH %d/%d B", ui->flash_used, ui->flash_free);
+    } else if (ui->flash_used >= 0 && ui->flash_free >= 0) {
         int used = ui->flash_used * 10 / 1024, free = ui->flash_free * 10 / 1024;
-        snprintf(info, sizeof(info), "NVS %d.%d/%d.%dK", used / 10, used % 10, free / 10, free % 10);
-    } else snprintf(info, sizeof(info), "NVS -/-");
+        snprintf(info, sizeof(info), "FLASH %d.%d/%d.%dK", used / 10, used % 10, free / 10, free % 10);
+    } else snprintf(info, sizeof(info), "FLASH -/-");
     centered(s, center, 13 + gap, info, 1, MUTED);
     if (*ui->uuid) {
         centered(s, center, 13 + 3 * gap, ui->uuid + 18, 1, MUTED);
@@ -534,15 +536,21 @@ static void device(MenuSurface s, const FishUI *ui, int height, const char *vers
         centered(s, center, 13 + 2 * gap, info, 1, MUTED);
     } else centered(s, center, 13 + 2 * gap, "UUID -", 1, MUTED);
 
-    const char *actions[] = {word(ui, "CHECK UPDATE", "ПРОВЕРИТЬ"), word(ui, "OTA UNAVAILABLE", "OTA НЕДОСТУПНО"),
+    const char *actions[] = {word(ui, "CHECK UPDATE", "ПРОВЕРИТЬ"), word(ui, "UPDATE VIA USB", "ОБНОВЛ. ПО USB"),
                             word(ui, "CHECKING", "ПРОВЕРКА"), word(ui, "UP TO DATE", "АКТУАЛЬНО"),
                             word(ui, "INSTALL UPDATE", "ОБНОВИТЬ"), word(ui, "INSTALLING", "ОБНОВЛЕНИЕ"),
                             word(ui, "NO WI-FI", "НЕТ WI-FI"), word(ui, "RETRY UPDATE", "ПОВТОРИТЬ")};
     const char *action = actions[ui->update];
+    if (ui->virtual_device) {
+        if (ui->update == FISH_UPDATE_UNAVAILABLE) action = word(ui, "UPDATE IN APP", "ОБНОВЛ. В MAC");
+        if (ui->update == FISH_UPDATE_IDLE) action = word(ui, "CHECK GITHUB", "ПРОВЕРИТЬ GITHUB");
+        if (ui->update == FISH_UPDATE_AVAILABLE) action = word(ui, "OPEN RELEASE", "ОТКРЫТЬ РЕЛИЗ");
+    }
     int action_w = min_int(s.width, text_width(action, 1) + 10);
     int y = height - 11;
-    frame(s, center - action_w / 2, y - 1, action_w, 11, ACCENT);
-    centered(s, center, y + 1, action, 1, WHITE);
+    if (ui->update != FISH_UPDATE_UNAVAILABLE)
+        frame(s, center - action_w / 2, y - 1, action_w, 11, ACCENT);
+    centered(s, center, y + 1, action, 1, ui->update == FISH_UPDATE_UNAVAILABLE ? MUTED : WHITE);
 }
 
 static void render_scene(const FishUI *ui, const Tank *tank, int width, int height, int first_row, int rows,

@@ -5,7 +5,19 @@ import Foundation
 final class Serial: ObservableObject {
     @Published private(set) var connected = false
     @Published private(set) var log: [String] = []
+    @Published private(set) var receivedText = ""
+    @Published private(set) var deviceReport: DeviceReport?
+    @Published var baudRate = 115200
+
+    struct DeviceReport {
+        let version, uuid: String
+        let used, free: Int
+    }
+
+    private var receivedBytes = Data()
+    private static let receiveHistory = 256 * 1024
     @Published private(set) var info = ""
+    @Published private(set) var radioAddress: String?
     @Published private(set) var snapshot: String?
     @Published private(set) var pending = false
 
@@ -13,11 +25,25 @@ final class Serial: ObservableObject {
     @Published var path = ""
     @Published var draft = ""
     private let virtual: ((String) -> String)?
+    private let guestSend: ((String) -> Void)?
 
     init(virtual: ((String) -> String)? = nil) {
         self.virtual = virtual
+        guestSend = nil
         connected = virtual != nil
     }
+
+    init(guestSend: @escaping (String) -> Void) {
+        virtual = nil
+        self.guestSend = guestSend
+    }
+
+    func guestStopped() {
+        if draft == snapshot { draft = "" }
+        disconnect()
+    }
+
+    func receiveGuest(_ bytes: Data) { ingest(bytes) }
 
     private var port: Int32 = -1
     private var reader: DispatchSourceRead?
@@ -27,6 +53,10 @@ final class Serial: ObservableObject {
     private var output = Data()
     private var intended: String?
     private var timer: Timer?
+    private var portalCommand: String?
+    private var portalConfirmed = false
+    private var nextPortalRequest: TimeInterval = 0
+    private var portalSnapshotNeeded = false
 
     static func ports() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? [])
@@ -47,11 +77,11 @@ final class Serial: ObservableObject {
         var settings = termios()
         guard tcgetattr(fd, &settings) == 0 else { fail("Couldn't configure port"); close(fd); return }
         cfmakeraw(&settings)
-        cfsetspeed(&settings, speed_t(B115200))
+        cfsetspeed(&settings, speed_t(baudRate))
         settings.c_cflag |= UInt(CLOCAL | CREAD)
         settings.c_cflag &= ~UInt(HUPCL | CRTSCTS)
         guard tcsetattr(fd, TCSANOW, &settings) == 0 else {
-            fail("Couldn't set 115200 8N1")
+            fail("Couldn't set \(baudRate) 8N1")
             close(fd)
             return
         }
@@ -63,6 +93,8 @@ final class Serial: ObservableObject {
         reader = source
         source.resume()
         send("INFO")
+        send("RADIO")
+        send("DEVICE")
     }
 
     func disconnect() {
@@ -74,6 +106,12 @@ final class Serial: ObservableObject {
         port = -1
         connected = false
         info = ""
+        radioAddress = nil
+        deviceReport = nil
+        portalCommand = nil
+        portalConfirmed = false
+        nextPortalRequest = 0
+        portalSnapshotNeeded = false
         snapshot = nil
         input.removeAll()
         output.removeAll()
@@ -81,11 +119,31 @@ final class Serial: ObservableObject {
         finish()
     }
 
-    func readSnapshot() {
+    func readSnapshot(preserveDraft: Bool = false) {
         guard connected, !pending else { return }
-        snapshot = nil
+        if preserveDraft && !draft.isEmpty && draft != snapshot { return }
+        if !preserveDraft { snapshot = nil }
         wait()
         send("GET")
+    }
+
+    func updatePortal(_ command: String?) {
+        guard virtual == nil, connected else { return }
+        if command != portalCommand {
+            send("RADIO_UNLINK")
+            portalCommand = command
+            portalConfirmed = false
+            nextPortalRequest = 0
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let command, !portalConfirmed, now >= nextPortalRequest {
+            nextPortalRequest = now + 1
+            send(command)
+        }
+        if portalSnapshotNeeded, !pending, draft.isEmpty || draft == snapshot {
+            portalSnapshotNeeded = false
+            readSnapshot(preserveDraft: true)
+        }
     }
 
     func writeSnapshot(_ text: String) {
@@ -109,16 +167,39 @@ final class Serial: ObservableObject {
             return
         }
 
+        runFlash(tool: tool, path: path, directory: firmware, arguments: ["@flash_args"],
+                 label: "Flashing ST7789 \(profile) → \(path)")
+    }
+
+    func upload(image: FirmwareImage, offset: Int, to path: String) throws {
+        guard !flashing, !pending, !path.isEmpty else { throw FirmwareError("Select an available USB port.") }
+        guard let tool = Self.esptool(at: FirmwareImage.buildRoot) else {
+            throw FirmwareError("Install esptool or launch Fishery from scripts/app.sh.")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            try image.data.write(to: directory.appendingPathComponent("firmware.bin"))
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+        runFlash(tool: tool, path: path, directory: directory,
+                 arguments: [String(format: "0x%x", offset), "firmware.bin"],
+                 label: "Flashing \(image.name) → \(path)", temporary: true)
+    }
+
+    private func runFlash(tool: String, path: String, directory: URL, arguments: [String],
+                          label: String, temporary: Bool = false) {
         disconnect()
         let job = Process()
         let stream = Pipe()
         job.executableURL = URL(fileURLWithPath: tool)
-        job.currentDirectoryURL = firmware
-        job.arguments = ["--chip", "esp32", "--port", path, "--baud", "115200",
-                         "write_flash", "@flash_args"]
+        job.currentDirectoryURL = directory
+        job.arguments = ["--chip", "esp32", "--port", path, "--baud", "115200", "write_flash"] + arguments
         job.standardOutput = stream
         job.standardError = stream
-        append("Flashing ST7789 \(profile) → \(path)")
+        append(label)
         do {
             try job.run()
             flashing = true
@@ -126,6 +207,7 @@ final class Serial: ObservableObject {
                 let report = stream.fileHandleForReading.readDataToEndOfFile()
                 job.waitUntilExit()
                 let result = job.terminationStatus
+                if temporary { try? FileManager.default.removeItem(at: directory) }
                 DispatchQueue.main.async {
                     for line in String(decoding: report, as: UTF8.self).split(whereSeparator: \.isNewline).suffix(60) {
                         self.append(String(line))
@@ -135,6 +217,7 @@ final class Serial: ObservableObject {
                 }
             }
         } catch {
+            if temporary { try? FileManager.default.removeItem(at: directory) }
             append(error.localizedDescription)
         }
     }
@@ -149,8 +232,9 @@ final class Serial: ObservableObject {
     private func wait() {
         pending = true
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
-            self?.append("No response. Reconnect the port.")
-            self?.disconnect()
+            self?.append("No response to the flash command. Serial is still open.")
+            self?.snapshot = nil
+            self?.finish()
         }
     }
 
@@ -180,11 +264,19 @@ final class Serial: ObservableObject {
         guard connected else { return }
         if line.hasPrefix("WIFI ") {
             append("› WIFI [credentials]")
+        } else if line.hasPrefix("RADIO_LINK ") {
+            append("› RADIO_LINK [peer and key]")
         } else {
             append("› " + (line.hasPrefix("PUT ") ? "PUT [collection]" : line))
         }
         if let virtual {
-            receive(virtual(line))
+            let response = virtual(line)
+            capture(Data((response + "\n").utf8))
+            receive(response)
+            return
+        }
+        if let guestSend {
+            guestSend(line)
             return
         }
         output.append(contentsOf: (line + "\n").utf8)
@@ -219,7 +311,12 @@ final class Serial: ObservableObject {
             }
             return
         }
-        for byte in bytes.prefix(count) {
+        ingest(Data(bytes.prefix(count)))
+    }
+
+    private func ingest(_ bytes: Data) {
+        capture(bytes)
+        for byte in bytes {
             if byte == 10 {
                 if !discarding {
                     receive(String(decoding: input, as: UTF8.self).trimmingCharacters(in: .controlCharacters))
@@ -234,23 +331,78 @@ final class Serial: ObservableObject {
         }
     }
 
+    var receivedHex: String {
+        stride(from: 0, to: receivedBytes.count, by: 16).map { offset in
+            receivedBytes.dropFirst(offset).prefix(16).map { String(format: "%02X", $0) }.joined(separator: " ")
+        }.joined(separator: "\n")
+    }
+
+    func clearReceived() {
+        receivedBytes.removeAll(keepingCapacity: true)
+        receivedText = ""
+    }
+
+    private func capture(_ bytes: Data) {
+        receivedBytes.append(bytes)
+        let excess = receivedBytes.count - Self.receiveHistory
+        if excess > 0 { receivedBytes.removeFirst(excess) }
+        receivedText = String(decoding: receivedBytes, as: UTF8.self)
+    }
+
     private func receive(_ line: String) {
         guard !line.isEmpty else { return }
         let decoded = Collection.decode(line)
         append(decoded.map { "‹ Fish read: \($0.count)" } ?? "‹ " + line)
         if line.hasPrefix("INFO ") { info = String(line.dropFirst(5)) }
+        if line.hasPrefix("DEVICE ") {
+            let fields = line.split(separator: " ")
+            if fields.count == 5, fields[1].hasPrefix("FW="), fields[2].hasPrefix("UUID="),
+               fields[3].hasPrefix("USED="), fields[4].hasPrefix("FREE="),
+               let used = Int(fields[3].dropFirst(5)), let free = Int(fields[4].dropFirst(5)) {
+                deviceReport = DeviceReport(version: String(fields[1].dropFirst(3)),
+                                            uuid: String(fields[2].dropFirst(5)), used: used, free: free)
+            }
+        }
+        if line.hasPrefix("RADIO ") {
+            let address = String(line.dropFirst(6))
+            radioAddress = address.utf8.count == 12 && address.utf8.allSatisfy {
+                (48...57).contains($0) || (97...102).contains($0)
+            } ? address : nil
+        }
+        if line == "PORTAL LINKED" { portalConfirmed = true }
+        if line == "PORTAL CLOSED" || line.hasPrefix("PORTAL ERROR") { portalConfirmed = false }
+        if line == "PORTAL CHANGED" { portalSnapshotNeeded = true }
         if line == "READY FISHERY/1" {
+            if guestSend != nil {
+                if draft == snapshot { draft = "" }
+                connected = true
+            }
             snapshot = nil
+            radioAddress = nil
+            portalCommand = nil
+            portalConfirmed = false
+            nextPortalRequest = 0
             finish()
             send("INFO")
+            if guestSend == nil { send("RADIO") }
+            send("DEVICE")
+            if guestSend != nil {
+                readSnapshot(preserveDraft: true)
+            } else {
+                portalSnapshotNeeded = true
+            }
+        } else if guestSend != nil && (line == "FLASH CHANGED" || line == "PORTAL CHANGED") {
+            readSnapshot(preserveDraft: true)
         } else if pending {
             if decoded != nil && intended == nil {
                 snapshot = line
                 draft = line
                 finish()
+                send("DEVICE")
             } else if line == "OK SAVED", let intended {
                 snapshot = intended
                 finish()
+                send("DEVICE")
             } else if line.hasPrefix("ERR ") {
                 snapshot = nil
                 finish()

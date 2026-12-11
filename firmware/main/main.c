@@ -1,5 +1,6 @@
 #include "aquarium.h"
 #include "update.h"
+#include "radio.h"
 #include "bootloader_random.h"
 #include "esp_app_desc.h"
 #include "esp_random.h"
@@ -71,15 +72,38 @@ static FishPassage passage;
 static FishArrival arrivals[FISH_MAX];
 static int link_side, link_percent;
 static bool exported;
+static bool radio_linked;
+static uint8_t radio_peer[RADIO_MAC];
+static int64_t next_radio_send;
+
+typedef struct {
+    uint8_t peer[RADIO_MAC], id[RADIO_TX];
+} RadioReceipt;
+
+typedef struct {
+    uint8_t version, next_receipt;
+    uint8_t target[RADIO_MAC];
+    RadioPacket outgoing;
+    RadioReceipt receipts[8];
+} RadioJournal;
+
+static RadioJournal radio_journal = {.version = 1};
+static char saved_blob[FISH_SNAPSHOT_CAP + sizeof(RadioJournal)];
+
 #ifndef FISH_QEMU
 static SemaphoreHandle_t transferred;
 #endif
 
-static esp_err_t save(const Tank *next)
+static esp_err_t save_with_radio(const Tank *next, const RadioJournal *journal)
 {
-    char snapshot[FISH_SNAPSHOT_CAP];
-    fish_encode(next, snapshot);
-    esp_err_t error = nvs_set_blob(flash, "snapshot", snapshot, strlen(snapshot) + 1);
+    fish_encode(next, saved_blob);
+    size_t size = strlen(saved_blob) + 1;
+    if (journal->outgoing.kind || journal->next_receipt ||
+        memcmp(journal->receipts[0].peer, (uint8_t[RADIO_MAC]){0}, RADIO_MAC)) {
+        memcpy(saved_blob + size, journal, sizeof(*journal));
+        size += sizeof(*journal);
+    }
+    esp_err_t error = nvs_set_blob(flash, "snapshot", saved_blob, size);
     if (error == ESP_OK) error = nvs_commit(flash);
     if (error == ESP_OK) {
         static FishArrival routes[FISH_MAX];
@@ -93,8 +117,14 @@ static esp_err_t save(const Tank *next)
         }
         memcpy(arrivals, routes, sizeof(arrivals));
         tank = *next;
+        radio_journal = *journal;
     }
     return error;
+}
+
+static esp_err_t save(const Tank *next)
+{
+    return save_with_radio(next, &radio_journal);
 }
 
 static esp_err_t load(void)
@@ -103,18 +133,24 @@ static esp_err_t load(void)
     if (error != ESP_OK) return error;
     error = nvs_open_from_partition("fishery", "aquarium", NVS_READWRITE, &flash);
     if (error != ESP_OK) return error;
-    char snapshot[FISH_SNAPSHOT_CAP];
-    size_t size = sizeof(snapshot);
-    error = nvs_get_blob(flash, "snapshot", snapshot, &size);
+    size_t size = sizeof(saved_blob);
+    error = nvs_get_blob(flash, "snapshot", saved_blob, &size);
     if (error == ESP_ERR_NVS_NOT_FOUND) {
         Tank demo;
         fish_demo(&demo);
         return save(&demo);
     }
     if (error != ESP_OK) return error;
-    if (size == 0 || snapshot[size - 1] != '\0' ||
-        strlen(snapshot) + 1 != size || !fish_decode(snapshot, &tank)) return ESP_ERR_INVALID_STATE;
-    return ESP_OK;
+    const char *end = memchr(saved_blob, 0, size);
+    if (!end || end - saved_blob >= FISH_SNAPSHOT_CAP) return ESP_ERR_INVALID_STATE;
+    size_t snapshot_size = end - saved_blob + 1;
+    if (size != snapshot_size) {
+        if (size - snapshot_size != sizeof(radio_journal)) return ESP_ERR_INVALID_STATE;
+        memcpy(&radio_journal, end + 1, sizeof(radio_journal));
+        if (radio_journal.version != 1 || radio_journal.next_receipt >= 8 ||
+            (radio_journal.outgoing.kind && radio_journal.outgoing.kind != 'F')) return ESP_ERR_INVALID_STATE;
+    }
+    return fish_decode(saved_blob, &tank) ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 static esp_err_t read_device_id(char uuid[37])
@@ -165,6 +201,7 @@ static void reply(const char *text)
 
 static bool start_send(int index, bool solo)
 {
+    if (radio_journal.outgoing.kind) return false;
     double time = (esp_timer_get_time() - playback_origin) / 1000000.0;
     double clearance = fish_passage_clearance(&tank.items[index]);
     FishPanel panel = fish_panel(FISH_PANEL);
@@ -214,7 +251,8 @@ static bool apply_key(FishKey key)
         return true;
     }
     if (change != FISH_UI_NAVIGATION && !storage_ready) return false;
-    if (change == FISH_UI_UPDATE) {
+    if (change == FISH_UI_SAVE_TANK && radio_journal.outgoing.kind) return false;
+    if (change == FISH_UI_UPDATE && !radio_linked) {
         update_request(flash);
         next_ui.update = update_status();
     }
@@ -230,6 +268,9 @@ static bool apply_key(FishKey key)
         return false;
     }
     ui = next_ui;
+#ifdef FISH_QEMU
+    if (change == FISH_UI_SAVE_TANK || change == FISH_UI_SAVE_LANGUAGE) reply("FLASH CHANGED");
+#endif
     return true;
 }
 
@@ -326,11 +367,172 @@ static void poll_battery(int64_t now)
 }
 #endif
 
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static bool decode_hex(const char *text, uint8_t *bytes, size_t count)
+{
+    if (strlen(text) != 2 * count) return false;
+    for (size_t i = 0; i < count; ++i) {
+        int a = hex_nibble(text[2 * i]), b = hex_nibble(text[2 * i + 1]);
+        if (a < 0 || b < 0) return false;
+        bytes[i] = a * 16 + b;
+    }
+    return true;
+}
+
+static bool radio_command(const char *line)
+{
+    if (strcmp(line, "RADIO") == 0) {
+        uint8_t mac[RADIO_MAC];
+        char result[19];
+        if (radio_address(mac)) {
+            snprintf(result, sizeof(result), "RADIO %02x%02x%02x%02x%02x%02x",
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            reply(result);
+        } else reply("RADIO UNAVAILABLE");
+        return true;
+    }
+    if (!strcmp(line, "RADIO_UNLINK")) {
+        if (radio_linked) {
+            radio_close();
+            radio_linked = false;
+            link_side = 0;
+            if (passage.side && !passage.incoming) passage.side = 0;
+        }
+        reply("PORTAL CLOSED");
+        return true;
+    }
+    if (!strncmp(line, "RADIO_LINK ", 11)) {
+        char side[6], address[13], secret[33], extra;
+        uint8_t mac[RADIO_MAC], key[RADIO_KEY], self[RADIO_MAC];
+        int percent;
+        if (sscanf(line + 11, "%5s %3d %12s %32s %c", side, &percent, address, secret, &extra) != 4 ||
+            (strcmp(side, "LEFT") && strcmp(side, "RIGHT")) || percent < 0 || percent > 100 ||
+            !decode_hex(address, mac, sizeof(mac)) || !decode_hex(secret, key, sizeof(key)) ||
+            (mac[0] & 1) || !memcmp(mac, (uint8_t[RADIO_MAC]){0}, RADIO_MAC) || !radio_address(self) || !memcmp(self, mac, RADIO_MAC)) {
+            reply("PORTAL ERROR FORMAT");
+        } else if (radio_linked && !memcmp(radio_peer, mac, sizeof(mac))) {
+            reply("PORTAL LINKED");
+        } else if (!storage_ready || radio_linked || passage.side ||
+                   (radio_journal.outgoing.kind && memcmp(radio_journal.target, mac, sizeof(mac))) ||
+                   !radio_open(mac, key)) {
+            reply("PORTAL ERROR BUSY");
+        } else {
+            memcpy(radio_peer, mac, sizeof(mac));
+            link_side = !strcmp(side, "LEFT") ? -1 : 1;
+            link_percent = percent;
+            radio_linked = true;
+            next_radio_send = 0;
+            reply("PORTAL LINKED");
+        }
+        return true;
+    }
+#ifdef FISH_QEMU
+    if (!strncmp(line, "AIR RX ", 7)) {
+        RadioPacket packet;
+        reply(decode_hex(line + 7, (uint8_t *)&packet, sizeof(packet)) && radio_inject(&packet)
+              ? "OK AIR" : "ERR AIR");
+        return true;
+    }
+#endif
+    return false;
+}
+
+static bool packet_fish(const RadioPacket *packet, Fish *fish)
+{
+    char text[5 + RADIO_RECORD + 1] = "FISH1";
+    memcpy(text + 5, packet->record, RADIO_RECORD);
+    Tank single;
+    if (packet->solo > 1 || !fish_decode(text, &single) || single.count != 1) return false;
+    *fish = single.items[0];
+    return true;
+}
+
+static void handle_radio(RadioPacket packet, double time)
+{
+    Fish fish;
+    if (!packet_fish(&packet, &fish)) return;
+    int index = 0;
+    while (index < tank.count && memcmp(tank.items[index].genome, fish.genome, FISH_GENOME)) ++index;
+    RadioJournal journal = radio_journal;
+    if (packet.kind == 'F') {
+        for (int i = 0; i < 8; ++i) {
+            RadioReceipt *receipt = &journal.receipts[i];
+            if (!memcmp(receipt->peer, radio_peer, RADIO_MAC) && !memcmp(receipt->id, packet.id, RADIO_TX)) {
+                packet.kind = 'A';
+                radio_send(&packet);
+                return;
+            }
+        }
+        if (index < tank.count || tank.count == FISH_MAX || journal.outgoing.kind) {
+            packet.kind = 'N';
+            radio_send(&packet);
+            return;
+        }
+        if (passage.side || (ui.screen != FISH_AQUARIUM && !packet.solo)) return;
+        Tank next = tank;
+        next.items[next.count++] = fish;
+        RadioReceipt *receipt = &journal.receipts[journal.next_receipt];
+        memcpy(receipt->peer, radio_peer, RADIO_MAC);
+        memcpy(receipt->id, packet.id, RADIO_TX);
+        journal.next_receipt = (journal.next_receipt + 1) % 8;
+        if (save_with_radio(&next, &journal) != ESP_OK) return;
+
+        double clearance = fish_passage_clearance(&tank.items[index]);
+        passage = (FishPassage){index, link_side, true, time + clearance, link_percent / 100.0,
+                                packet.solo, time, -1, 0};
+        arrivals[index] = (FishArrival){.center = passage.center, .row = passage.row, .side = passage.side};
+        packet.kind = 'A';
+        radio_send(&packet);
+        reply("PORTAL CHANGED");
+    } else if ((packet.kind == 'A' || packet.kind == 'N') && journal.outgoing.kind &&
+               !memcmp(journal.target, radio_peer, RADIO_MAC) &&
+               !memcmp(journal.outgoing.id, packet.id, RADIO_TX) &&
+               !memcmp(journal.outgoing.record, packet.record, RADIO_RECORD)) {
+        Tank next = tank;
+        if (packet.kind == 'A' && index < next.count)
+            memmove(&next.items[index], &next.items[index + 1], (size_t)(--next.count - index) * sizeof(Fish));
+        journal.outgoing.kind = 0;
+        if (save_with_radio(&next, &journal) != ESP_OK) return;
+        passage.side = 0;
+        if (packet.kind == 'A') {
+            if (ui.fish >= tank.count) ui.fish = tank.count ? tank.count - 1 : 0;
+            if (packet.solo) {
+                ui.screen = FISH_COLLECTION;
+                ui.entered_at = esp_timer_get_time() / 1000000.0;
+                ui.direction = 0;
+            }
+            reply("PORTAL CHANGED");
+        } else {
+            ui.transport_failed_until = esp_timer_get_time() / 1000000.0 + 1.5;
+            reply("PORTAL REJECTED");
+        }
+    }
+}
+
+static void poll_radio(int64_t tick, double time)
+{
+    if (!radio_linked || !storage_ready) return;
+    RadioPacket packet;
+    while (radio_receive(&packet)) handle_radio(packet, time);
+    if (radio_journal.outgoing.kind && tick >= next_radio_send &&
+        !memcmp(radio_journal.target, radio_peer, RADIO_MAC)) {
+        radio_send(&radio_journal.outgoing);
+        next_radio_send = tick + 500000;
+    }
+}
+
 static bool transfer_command(const char *line)
 {
     const char *args = strchr(line, ' ');
     size_t length = args ? (size_t)(args - line) : strlen(line);
     if (strcmp(line, "UNLINK") == 0) {
+        if (radio_linked) radio_command("RADIO_UNLINK");
         passage.side = link_side = 0;
         reply("OK UNLINKED");
         return true;
@@ -338,7 +540,7 @@ static bool transfer_command(const char *line)
     if (length == 4 && strncmp(line, "LINK", length) == 0) {
         char side[6], extra;
         int percent;
-        if (passage.side) reply("ERR BUSY");
+        if (passage.side || radio_linked || radio_journal.outgoing.kind) reply("ERR BUSY");
         else if (!args || sscanf(args, " %5s %3d %c", side, &percent, &extra) != 2 ||
                  percent < 0 || percent > 100 || (strcmp(side, "LEFT") != 0 && strcmp(side, "RIGHT") != 0))
             reply("ERR LINK");
@@ -368,6 +570,7 @@ static bool transfer_command(const char *line)
         return true;
     }
 
+    if (radio_linked || radio_journal.outgoing.kind) { reply("ERR RADIO"); return true; }
     char record[5 + 2 * FISH_GENOME + 2];
     Tank single, next = tank;
     enum { record_length = 2 * FISH_GENOME + 1 };
@@ -433,16 +636,30 @@ static void advance_passage(double time)
         char text[FISH_SNAPSHOT_CAP];
         fish_encode(&single, text);
         text[5 + 2 * FISH_GENOME + 1] = 0;
-        memcpy(text, "FISH ", 5);
+        if (radio_linked) {
+            RadioJournal journal = radio_journal;
+            memcpy(journal.target, radio_peer, RADIO_MAC);
+            journal.outgoing = (RadioPacket){.kind = 'F', .solo = passage.solo};
+            esp_fill_random(journal.outgoing.id, RADIO_TX);
+            memcpy(journal.outgoing.record, text + 5, RADIO_RECORD);
+            if (save_with_radio(&tank, &journal) != ESP_OK) {
+                passage.side = 0;
+                reply("PORTAL ERROR STORAGE");
+                return;
+            }
+            next_radio_send = 0;
+        } else {
+            memcpy(text, "FISH ", 5);
+            reply(text);
+        }
         exported = true;
-        reply(text);
     }
 }
 
 static void command(char *line)
 {
     if (strcmp(line, "HELP") == 0) {
-        reply("OK INFO, DEVICE, WIFI <SSID>|<password>, UI, GET, PUT <base> <next>, KEY LEFT|OK|RIGHT|HOLD, LINK LEFT|RIGHT <row%>, UNLINK, SEND <index>, RECEIVE <record> [FAST], RELEASE <record>, HELP");
+        reply("OK INFO, DEVICE, RADIO, RADIO_LINK <side> <row%> <MAC> <key>, RADIO_UNLINK, WIFI <SSID>|<password>, UI, GET, PUT <base> <next>, KEY LEFT|OK|RIGHT|HOLD, LINK LEFT|RIGHT <row%>, UNLINK, SEND <index>, RECEIVE <record> [FAST], RELEASE <record>, HELP");
         return;
     }
     if (strcmp(line, "UI") == 0) {
@@ -479,6 +696,7 @@ static void command(char *line)
         reply(status);
         return;
     }
+    if (radio_command(line)) return;
     if (!storage_ready) {
         reply("ERR STORAGE_UNAVAILABLE");
         return;
@@ -496,7 +714,7 @@ static void command(char *line)
         fish_encode(&tank, snapshot);
         reply(snapshot);
     } else if (strncmp(line, "PUT ", 4) == 0) {
-        if (passage.side) { reply("ERR BUSY"); return; }
+        if (passage.side || radio_journal.outgoing.kind) { reply("ERR BUSY"); return; }
         char *previous = line + 4;
         char *next_text = strchr(previous, ' ');
         if (!next_text) { reply("ERR FORMAT"); return; }
@@ -635,6 +853,9 @@ void app_main(void)
     uint8_t language = FISH_INITIAL_LANGUAGE;
     if (storage_ready) nvs_get_u8(flash, "language", &language);
     ui = fish_ui_init(language);
+#ifdef FISH_QEMU
+    ui.virtual_device = true;
+#endif
     if (storage_ready) {
         error = read_device_id(ui.uuid);
         if (error != ESP_OK) ESP_LOGE(tag, "Device UUID unavailable: %s", esp_err_to_name(error));
@@ -678,6 +899,7 @@ void app_main(void)
         double now = tick / 1000000.0;
         double time = (tick - playback_origin) / 1000000.0;
         advance_passage(time);
+        poll_radio(tick, time);
 #ifdef FISH_QEMU
         refresh_virtual_display(display, now, time, pixels);
 #else

@@ -14,7 +14,7 @@ struct FisheryApp: App {
 
         WindowGroup("Aquarium", for: UUID.self) { $id in
             if let device = workspace.devices.first(where: { $0.id == id }) {
-                Aquarium(workspace: workspace, device: device, serial: workspace.serial(for: device))
+                DeviceDisplayWindow(workspace: workspace, device: device, guest: workspace.guest(for: device))
                     .navigationTitle(device.displayName)
             }
         }
@@ -39,7 +39,7 @@ struct Manager: View {
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 Button {
-                                    openWindow(value: device.id)
+                                    play(device)
                                 } label: {
                                     Image(systemName: "play.fill")
                                 }
@@ -64,17 +64,21 @@ struct Manager: View {
             if let device = workspace.devices.first(where: { $0.id == selected }) {
                 VStack(spacing: 0) {
                     Picker("Section", selection: $tab) {
-                        ForEach(["Settings", "USB & Flash"], id: \.self) { Text($0) }
+                        ForEach(["Settings", "USB & Flash", "Firmware"], id: \.self) { Text($0) }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: 370)
+                    .frame(maxWidth: 460)
                     .padding(14)
                     Divider()
                     if tab == "Settings" {
                         DeviceSettings(workspace: workspace, device: device).id(device.id)
+                    } else if tab == "Firmware" {
+                        FirmwareView(workspace: workspace, device: device, serial: workspace.serial(for: device),
+                                     guest: workspace.guest(for: device)).id(device.id)
                     } else {
-                        Hardware(device: device, serial: workspace.serial(for: device)).id(device.id)
+                        DeviceFlashView(device: device, serial: workspace.serial(for: device),
+                                        guest: workspace.guest(for: device)).id(device.id)
                     }
                 }
                 .navigationTitle(device.displayName)
@@ -89,6 +93,21 @@ struct Manager: View {
         )) {
             Button("Close", role: .cancel) {}
         } message: { Text(workspace.error ?? "") }
+    }
+
+    private func play(_ device: Device) {
+        if device.type == .virtual {
+            let guest = workspace.guest(for: device)
+            if guest.installed {
+                selected = device.id
+                tab = "Firmware"
+                do { try workspace.startGuest(for: device) }
+                catch { workspace.error = error.localizedDescription }
+                openWindow(value: device.id)
+                return
+            }
+        }
+        openWindow(value: device.id)
     }
 
     private func add(_ kind: DeviceKind) {
@@ -142,6 +161,111 @@ struct DeviceSettings: View {
     }
 }
 
+private struct DeviceDisplayWindow: View {
+    let workspace: Workspace
+    let device: Device
+    @ObservedObject var guest: GuestFirmware
+
+    var body: some View {
+        if device.type == .virtual && guest.installed {
+            QEMUWindow(guest: guest)
+        } else {
+            Aquarium(workspace: workspace, device: device, serial: workspace.serial(for: device))
+        }
+    }
+}
+
+private struct QEMUWindow: View {
+    @ObservedObject var guest: GuestFirmware
+    @ObservedObject private var display: QEMUScreen
+
+    init(guest: GuestFirmware) {
+        self.guest = guest
+        self.display = guest.screen
+    }
+    @State private var holdTask: Task<Void, Never>?
+    @State private var held = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                Color.black
+                if let frame = display.frame {
+                    Image(decorative: frame, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    VStack(spacing: 10) {
+                        if guest.running && guest.hasDisplay && guest.bootIssue == nil { ProgressView() }
+                        Text(guest.bootIssue ?? error ?? (guest.running ?
+                            (guest.hasDisplay ? "Waiting for QEMU display" : "QEMU is running in serial-only mode") : "QEMU stopped"))
+                        if !guest.running {
+                            Button("Start QEMU") {
+                                do { try guest.start(); error = nil }
+                                catch { self.error = error.localizedDescription }
+                            }
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(16)
+                }
+            }
+            .frame(width: 480, height: 480)
+            HStack(spacing: 12) {
+                Button { guest.send("KEY LEFT") } label: { key("chevron.left") }
+                    .buttonStyle(AquariumButtonStyle())
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                    .accessibilityLabel("Left")
+                Button {
+                    if !held { guest.send("KEY OK") }
+                    held = false
+                } label: { key("circle") }
+                    .buttonStyle(AquariumButtonStyle(onPress: trackOK))
+                    .keyboardShortcut(.return, modifiers: [])
+                    .accessibilityLabel("OK")
+                    .accessibilityAction(named: Text("Hold OK")) { guest.send("KEY HOLD") }
+                    .help("Tap to select, or hold to go back.")
+                Button { guest.send("KEY RIGHT") } label: { key("chevron.right") }
+                    .buttonStyle(AquariumButtonStyle())
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+                    .accessibilityLabel("Right")
+            }
+            .disabled(!guest.running)
+            .padding(.bottom, 8)
+        }
+        .background(.black)
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .onKeyPress(.escape) {
+            guard guest.running else { return .ignored }
+            guest.send("KEY HOLD")
+            return .handled
+        }
+        .onDisappear {
+            holdTask?.cancel()
+            guest.stop()
+        }
+    }
+
+    private func key(_ symbol: String) -> some View {
+        Image(systemName: symbol).frame(width: 32, height: 32)
+    }
+
+    private func trackOK(_ down: Bool) {
+        holdTask?.cancel()
+        if down {
+            held = false
+            holdTask = Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
+                held = true
+                guest.send("KEY HOLD")
+            }
+        }
+    }
+}
+
 struct Aquarium: View {
     @ObservedObject var workspace: Workspace
     let device: Device
@@ -152,7 +276,8 @@ struct Aquarium: View {
     private var menuState: FishUI {
         var state = workspace.menus[device.id] ?? fish_ui_init(FISH_EN)
         if device.type == .virtual {
-            fish_ui_device(&state, device.id.uuidString.lowercased(), -1, -1)
+            let usage = workspace.virtualFlashUsage(device.id)
+            fish_ui_device(&state, device.id.uuidString.lowercased(), usage.used, usage.free)
         }
         return state
     }
@@ -178,7 +303,7 @@ struct Aquarium: View {
                         passages: passages,
                         arrivals: arrivals,
                         portals: workspace.portals[device.id] ?? [],
-                        anchor: isVirtual ? AquariumAnchor(workspace: workspace, id: device.id) : nil)
+                        anchor: AquariumAnchor(workspace: workspace, id: device.id))
             }
             HStack(spacing: 12) {
                 key(.left, symbol: "chevron.left", title: "Left")
@@ -196,6 +321,12 @@ struct Aquarium: View {
         }
         .background(.black)
         .environment(\.colorScheme, .dark)
+        .onAppear {
+            if !isVirtual && serial.snapshot == nil { serial.readSnapshot(preserveDraft: true) }
+        }
+        .onChange(of: serial.connected) { _, connected in
+            if !isVirtual && connected && serial.snapshot == nil { serial.readSnapshot(preserveDraft: true) }
+        }
         .onDisappear { holdTask?.cancel() }
         .onKeyPress(.escape) {
             guard isVirtual || serial.connected else { return .ignored }
@@ -314,7 +445,7 @@ struct Display: View {
             let routeData = routes.isEmpty ? nil : routes.baseAddress
             passages.withUnsafeBufferPointer { active in
                 fish_ui_render_crossings(&menu, &tank, panel.width, panel.height, 0, panel.height, now, seconds,
-                                         batteryPercent, "0.3.0", active.baseAddress, Int32(active.count), routeData, &pixels)
+                                         batteryPercent, FirmwareImage.builtInVersion, active.baseAddress, Int32(active.count), routeData, &pixels)
             }
         }
         if monochrome {
