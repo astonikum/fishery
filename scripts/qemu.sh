@@ -15,8 +15,14 @@ elif [[ ! -f "$firmware/fishery.bin" ]]; then
     echo "Missing $firmware/fishery.bin" >&2
     exit 1
 else
-    # Refresh the application slot on each launch and preserve the device's NVS.
-    dd if="$firmware/fishery.bin" of="$flash" bs=65536 seek=1 conv=notrunc status=none
+    # Refresh the boot files and app slot while preserving NVS.
+    while read -r offset path; do
+        case "$path" in
+            bootloader/bootloader.bin|partition_table/partition-table.bin|fishery.bin)
+                dd if="$firmware/$path" of="$flash" bs=4096 seek="$((offset / 4096))" conv=notrunc status=none
+                ;;
+        esac
+    done < "$firmware/flash_args"
 fi
 exec "$qemu" -machine esp32 -drive "file=$flash,if=mtd,format=raw" \
     -serial "${FISHERY_QEMU_SERIAL:-stdio}" -monitor none -display sdl
