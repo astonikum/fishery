@@ -68,17 +68,30 @@ const char *fish_design_name(int version, int design)
     return version == 1 ? classic_names[design] : designs[design].name;
 }
 
-typedef enum { MATERIAL, HUE_CYCLE, HUE_GRADIENT } FinishMode;
-typedef struct { const char *name; uint16_t stops[5]; FinishMode mode; } Finish;
+// Special finishes use five discrete inks. Only the palette index moves.
+enum { EDGE, BASE, LIGHT, GLINT, SHADOW, TONES };
+typedef enum { METAL, GEM, HUE_CYCLE, HUE_GRADIENT } FinishMode;
+typedef struct { const char *name; uint16_t stops[TONES]; FinishMode mode; } Finish;
 
 static const Finish finishes[] = {
-    {"Gold",     {0xb266, 0xfbc4, 0xffed, 0xfffb, 0xfe27}, MATERIAL},
-    {"Platinum", {0x8c73, 0xc65a, 0xffff, 0xe73c, 0xa53b}, MATERIAL},
-    {"Ruby",     {0x8829, 0xf18a, 0xff1a, 0xfa31, 0xb069}, MATERIAL},
-    {"Sapphire", {0x431d, 0x64ff, 0xcfff, 0x969f, 0x581f}, MATERIAL},
-    {"Amethyst", {0x901f, 0xc35f, 0xff3f, 0xef3f, 0xab1f}, MATERIAL},
+    {"Gold",     {0x7203, 0xfe05, 0xff4a, 0xfffa, 0xcae2}, METAL},
+    {"Platinum", {0x39ca, 0xb61a, 0xe73d, 0xffff, 0x7392}, METAL},
+    {"Ruby",     {0x5008, 0xf12a, 0xfb93, 0xff59, 0xa82b}, GEM},
+    {"Sapphire", {0x1810, 0x22ff, 0x367f, 0xdfff, 0x295a}, GEM},
+    {"Amethyst", {0x380d, 0xb25e, 0xed1f, 0xff7f, 0x7036}, GEM},
     {"RGB Hue Cycle", {0xfcac, 0, 0x7fe3, 0, 0x5dff}, HUE_CYCLE},
     {"RGB Gradient", {0xf90c, 0, 0x2fed, 0, 0x8bff}, HUE_GRADIENT},
+};
+
+static const uint16_t spectrum[8][TONES] = {
+    {0x5806, 0xf9a8, 0xfc50, 0xff7a, 0xb086},
+    {0x6922, 0xfc22, 0xfe87, 0xffb5, 0xc242},
+    {0x59e0, 0xff06, 0xffd0, 0xfffc, 0xc442},
+    {0x0a27, 0x5f46, 0xbfcf, 0xeffa, 0x1548},
+    {0x01cc, 0x07ba, 0x87ff, 0xdfff, 0x0435},
+    {0x1010, 0x239f, 0x663f, 0xdfff, 0x1938},
+    {0x300f, 0xa23f, 0xd4ff, 0xf75f, 0x6017},
+    {0x580b, 0xf953, 0xfcbb, 0xff7f, 0xa810},
 };
 
 const char *fish_colorway_name(int colorway)
@@ -104,8 +117,9 @@ uint16_t fish_colorway_color(int design, int colorway, int channel)
     return ink.mark;
 }
 
-static void generate_design(Fish *fish, uint32_t seed, unsigned design)
+void fish_generate_design(Fish *fish, uint32_t seed, unsigned design)
 {
+    if (design >= sizeof(designs) / sizeof(*designs)) design = 0;
     uint32_t traits = mix(seed);
     unsigned name = mix(traits + 1u) % 1000;
     const FishDesign *style = &designs[design];
@@ -118,7 +132,7 @@ static void generate_design(Fish *fish, uint32_t seed, unsigned design)
 
 void fish_generate(Fish *fish, uint32_t seed)
 {
-    generate_design(fish, seed, mix(seed) % (unsigned)fish_design_count(2));
+    fish_generate_design(fish, seed, mix(seed) % (unsigned)fish_design_count(2));
 }
 
 void fish_demo(Tank *tank)
@@ -126,9 +140,9 @@ void fish_demo(Tank *tank)
     const uint8_t sample[] = {0, 1, 2, 4, 5, 6};
     const uint32_t seeds[] = {203, 409, 874, 1398, 2439, 31421};
     *tank = (Tank){0};
-    memset(tank->owned, 3, sizeof(tank->owned));
+    memset(tank->owned, 3, DECOR_CRYSTAL);
     for (unsigned i = 0; i < sizeof(sample); ++i)
-        generate_design(&tank->items[tank->count++], seeds[i], sample[i]);
+        fish_generate_design(&tank->items[tank->count++], seeds[i], sample[i]);
 }
 
 static int nibble(char ch)
@@ -141,7 +155,7 @@ static int nibble(char ch)
 // Truncated hashes of the original kind IDs. Keep these keys stable if the catalog changes.
 enum { DECOR_LEGACY_KINDS = 8 };
 static const uint8_t decor_keys[DECOR_KINDS + 1] = {
-    0x00, 0x0f, 0x1f, 0x38, 0x71, 0xf4, 0xcd, 0x3a, 0x4a, 0xbf
+    0x00, 0x0f, 0x1f, 0x38, 0x71, 0xf4, 0xcd, 0x3a, 0x4a, 0xbf, 0xc3, 0x9d, 0x58
 };
 
 bool fish_decode(const char *text, Tank *tank)
@@ -171,15 +185,23 @@ bool fish_decode(const char *text, Tank *tank)
             if (memcmp(next.items[i].genome, g, FISH_GENOME) == 0) return false;
         ++next.count;
     }
-    memset(next.owned, 3, sizeof(next.owned));
+    // A snapshot without a suffix historically granted three of the first nine items.
+    memset(next.owned, 3, DECOR_CRYSTAL);
     if (*read) {
         int kinds = !strncmp(read, ":d1", 3) ? DECOR_LEGACY_KINDS :
-                    !strncmp(read, ":d2", 3) ? DECOR_KINDS : 0;
-        if (!kinds || strlen(read + 3) != (size_t)(kinds + 2 * DECOR_SLOTS)) return false;
+                    !strncmp(read, ":d2", 3) ? DECOR_CRYSTAL :
+                    !strncmp(read, ":d3", 3) ? DECOR_KINDS : 0;
+        bool wide = kinds == DECOR_KINDS;
+        if (!kinds || strlen(read + 3) != (size_t)(kinds * (wide ? 2 : 1) + 2 * DECOR_SLOTS)) return false;
         read += 3;
         for (int i = 0; i < kinds; ++i) {
             int total = nibble(*read++);
             if (total < 0 || total > 9) return false;
+            if (wide) {
+                int units = nibble(*read++);
+                if (units < 0 || units > 9) return false;
+                total = total * 10 + units;
+            }
             next.owned[i] = total;
         }
         for (int i = 0; i < DECOR_SLOTS; ++i) {
@@ -211,16 +233,23 @@ void fish_encode(const Tank *tank, char out[FISH_SNAPSHOT_CAP])
         *out++ = fish->favorite ? '1' : '0';
     }
     bool custom = false, tall_kelp = tank->owned[DECOR_TALL_KELP] != 3;
-    for (int i = 0; i < DECOR_KINDS; ++i) custom |= tank->owned[i] != 3;
+    bool wide = false;
+    for (int i = 0; i < DECOR_KINDS; ++i) {
+        wide |= tank->owned[i] > 9 || (i >= DECOR_CRYSTAL && tank->owned[i]);
+        custom |= tank->owned[i] != (i < DECOR_CRYSTAL ? 3 : 0);
+    }
     for (int i = 0; i < DECOR_SLOTS; ++i) {
         custom |= tank->slots[i] != 0;
         tall_kelp |= tank->slots[i] == DECOR_TALL_KELP + 1;
     }
     if (custom) {
-        int kinds = tall_kelp ? DECOR_KINDS : DECOR_LEGACY_KINDS;
-        memcpy(out, tall_kelp ? ":d2" : ":d1", 3);
+        int kinds = wide ? DECOR_KINDS : tall_kelp ? DECOR_CRYSTAL : DECOR_LEGACY_KINDS;
+        memcpy(out, wide ? ":d3" : tall_kelp ? ":d2" : ":d1", 3);
         out += 3;
-        for (int i = 0; i < kinds; ++i) *out++ = hex[tank->owned[i]];
+        for (int i = 0; i < kinds; ++i) {
+            if (wide) *out++ = '0' + tank->owned[i] / 10;
+            *out++ = '0' + tank->owned[i] % 10;
+        }
         for (int i = 0; i < DECOR_SLOTS; ++i) {
             uint8_t key = decor_keys[tank->slots[i]];
             *out++ = hex[key >> 4];
@@ -232,48 +261,28 @@ void fish_encode(const Tank *tank, char out[FISH_SNAPSHOT_CAP])
 
 typedef struct { int x, y; } Point;
 typedef struct {
-    int left, right, direction, phase;
-    uint16_t solid;
+    Point origin;
+    int direction, length, phase;
     const Finish *finish;
-} Gradient;
-typedef struct { int width, first, last; uint16_t *pixels; const Gradient *gradient; int height; } Surface;
+} FinishPaint;
+typedef struct { int width, first, last; uint16_t *pixels; const FinishPaint *paint; int height; } Surface;
 
-enum { HUE_TURN = 6 * 256 };
-
-static uint16_t hue_color(int hue)
+// The sprite's own axes keep the bands attached through turns and DMA splits.
+// Eyes, teeth and sparks are literal colors, outside the tone index range.
+static uint16_t ink_at(Surface s, int x, int y, uint16_t tone)
 {
-    // HSV at fixed saturation and value. Each sector ramps one RGB channel.
-    unsigned step = (unsigned)hue & 255;
-    unsigned rise = 32 + step * 223 / 255, fall = 287 - rise;
-    unsigned r = 32, g = 32, b = 32;
-    switch (hue / 256) {
-        case 0: r = 255; g = rise; break;
-        case 1: r = fall; g = 255; break;
-        case 2: g = 255; b = rise; break;
-        case 3: g = fall; b = 255; break;
-        case 4: r = rise; b = 255; break;
-        case 5: r = 255; b = fall; break;
+    const FinishPaint *p = s.paint;
+    if (!p || tone >= TONES) return tone;
+    const uint16_t *palette = p->finish->stops;
+    if (p->finish->mode == HUE_CYCLE) {
+        palette = spectrum[p->phase / 8];
+    } else if (p->finish->mode == HUE_GRADIENT) {
+        int dx = (x - p->origin.x) * p->direction;
+        int diagonal = dx + (y - p->origin.y) / 2;
+        unsigned band = (unsigned)(diagonal * 64 / p->length + 32 + p->phase) & 63;
+        palette = spectrum[band / 8];
     }
-    return (uint16_t)(((r & 248) << 8) | ((g & 252) << 3) | (b >> 3));
-}
-
-static uint16_t ink_at(Surface s, int x, uint16_t previous)
-{
-    if (!s.gradient || previous == 0xffff || previous == 0x0842) return previous;
-    const Gradient *g = s.gradient;
-    if (g->finish->mode == HUE_CYCLE) return g->solid;
-    int position = g->direction > 0 ? x - g->left : g->right - x;
-    int t = position * 1023 / (g->right - g->left);
-    t = t < 0 ? 0 : t > 1023 ? 1023 : t;
-    if (g->finish->mode == HUE_GRADIENT)
-        return hue_color((g->phase + t * (HUE_TURN - 1) / 1023) % HUE_TURN);
-    const uint16_t *stops = g->finish->stops;
-    uint16_t a = stops[t / 256], b = stops[(t / 256 + 1) % 5];
-    unsigned f = t % 256, inv = 256 - f;
-    unsigned r = ((a >> 11) * inv + (b >> 11) * f) >> 8;
-    unsigned green = (((a >> 5) & 63) * inv + ((b >> 5) & 63) * f) >> 8;
-    unsigned blue = ((a & 31) * inv + (b & 31) * f) >> 8;
-    return (uint16_t)((r << 11) | (green << 5) | blue);
+    return palette[tone];
 }
 
 static void line(Surface s, Point a, Point b, uint16_t color)
@@ -283,7 +292,7 @@ static void line(Surface s, Point a, Point b, uint16_t color)
     int sx = a.x < b.x ? 1 : -1, sy = a.y < b.y ? 1 : -1, error = dx + dy;
     for (;;) {
         if (a.x >= 0 && a.x < s.width && a.y >= s.first && a.y < s.last)
-            s.pixels[(a.y - s.first) * s.width + a.x] = ink_at(s, a.x, color);
+            s.pixels[(a.y - s.first) * s.width + a.x] = ink_at(s, a.x, a.y, color);
         if (a.x == b.x && a.y == b.y) return;
         int twice = 2 * error;
         if (twice >= dy) { error += dy; a.x += sx; }
@@ -345,6 +354,122 @@ static Point project(FishCanvas c, int x, int y)
     return at(c.origin, x * c.length / 64, y * c.height / 32 + body_lift(c, x), c.direction);
 }
 
+static bool marking(Mark pattern, int x, int y, int variant)
+{
+    const int shift = (variant * 5) % 17;
+    switch (pattern) {
+        case MARK_SPECKLE:
+            return ((x + 39 + shift) % (7 + (variant & 1)) < 2) &&
+                   ((y + 28 + x / 3 + variant) % 6 < (variant % 3 == 0 ? 2 : 1));
+        case MARK_STRIPE: return (x + 45 + y / 2 + shift) % (7 + variant % 3) < 2;
+        case MARK_BAND: return (x + 53 + y / 3 + shift) % (17 + variant % 3) < 4;
+        case MARK_PHOTOPHORE: return y > 2 && y < 8 && (x + 41 + variant) % (5 + variant % 3) < 2;
+        case MARK_SCALE: return ((x + 42 + shift + (y + 20) / 3 * 2) % 8 < 2) && ((y + 24) % 6 < 3);
+        case MARK_LINE: return abs(y - (variant % 5 - 2) - x / 12) < 2 && x > -26 && x < 15;
+        case MARK_PATCH:
+            return (x + 47 + shift + y * y / 25) % (16 + variant % 3) < 5 && (y + 22 + variant) % 14 < 9;
+        case MARK_RIB: return x < 11 && y >= -6 && (y + 24 + x / 3 + variant) % 6 < 2;
+    }
+    return false;
+}
+
+static void project_path(FishCanvas c, const Path *path, Point *points)
+{
+    for (unsigned i = 0; i < path->count; ++i) {
+        DesignPoint p = path->points[i];
+        points[i] = project(c, p.x, p.y);
+    }
+}
+
+// Rasterize in the fish's local coordinates so highlights and markings follow
+// the swimming pose. A scanline requires at most twelve edge intersections.
+static void paint_shape(FishCanvas c, const Point *points, unsigned vertices, Ink ink,
+                        int variant, Mark pattern, bool fin)
+{
+    if (!vertices) return;
+    int top = c.surface.last, bottom = c.surface.first - 1;
+    for (unsigned i = 0; i < vertices; ++i) {
+        if (points[i].y < top) top = points[i].y;
+        if (points[i].y > bottom) bottom = points[i].y;
+    }
+    if (top < c.surface.first) top = c.surface.first;
+    if (bottom >= c.surface.last) bottom = c.surface.last - 1;
+    for (int y = top; y <= bottom; ++y) {
+        int crossings[12], count = 0;
+        for (unsigned i = 0; i < vertices; ++i) {
+            Point a = points[i], b = points[(i + 1) % vertices];
+            if ((a.y > y) == (b.y > y)) continue;
+            int x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
+            int j = count++;
+            while (j > 0 && crossings[j - 1] > x) {
+                crossings[j] = crossings[j - 1];
+                --j;
+            }
+            crossings[j] = x;
+        }
+        for (int i = 0; i + 1 < count; i += 2) {
+            int left = crossings[i] < 0 ? 0 : crossings[i];
+            int right = crossings[i + 1] >= c.surface.width ? c.surface.width - 1 : crossings[i + 1];
+            uint16_t *row = c.surface.pixels + (y - c.surface.first) * c.surface.width;
+            for (int x = left; x <= right; ++x) {
+                int sx = (x - c.origin.x) * c.direction * 64 / c.length;
+                int sy = (y - c.origin.y - body_lift(c, sx)) * 32 / c.height;
+                uint16_t color;
+                if (fin) {
+                    color = (sx + sy / 2 + 96) % 7 < 2 ? ink.shade : ink.mark;
+                } else {
+                    bool mark = sx < 13 && marking(pattern, sx, sy, variant);
+                    color = sy < -5 && pattern != MARK_RIB ? ink.mark : sy > 5 ? 0xffff : ink.outline;
+                    if (mark) color = sy < -5 ? ink.outline : sy > 5 ? ink.mark : ink.shade;
+                    if (mark && (pattern == MARK_BAND || pattern == MARK_PHOTOPHORE ||
+                                 pattern == MARK_LINE || pattern == MARK_SPECKLE)) color = ink.mark;
+                    if (!mark && sy >= -4 && sy <= -3 && sx >= -14 && sx < 8 &&
+                        ((sx + 16) % 11 < 6)) color = 0xffff;
+                }
+                const FinishPaint *paint = c.surface.paint;
+                if (paint && !fin) {
+                    if (color == 0xffff) color = sy > 5 ? LIGHT : GLINT;
+                    if (color == BASE) {
+                        // Wide, stepped reflections on metal, angular facets on gems.
+                        int diagonal = sx + (sy / 3) * 2;
+                        if (paint->finish->mode == GEM) {
+                            int facet = (diagonal + 96) % 16;
+                            if (facet < 3) color = LIGHT;
+                            else if (facet > 10 + sy / 2) color = SHADOW;
+                        } else if (sy >= 3) color = SHADOW;
+                        if (paint->finish->mode == METAL || paint->finish->mode == GEM) {
+                            int sweep = (diagonal + 128 - paint->phase * 2) & 63;
+                            if (sweep < 3) color = GLINT;
+                            else if (sweep < 6 || sweep == 9) color = LIGHT;
+                        }
+                    }
+                }
+                row[x] = ink_at(c.surface, x, y, color);
+            }
+        }
+    }
+    polygon(c.surface, points, vertices, fin ? ink.outline : ink.shade);
+}
+
+static void paint_fin(FishCanvas c, const Path *path, Ink ink)
+{
+    Point points[12];
+    project_path(c, path, points);
+    paint_shape(c, points, path->count, ink, 0, MARK_LINE, true);
+}
+
+static void draw_eye(FishCanvas c, Point eye)
+{
+    int radius = c.height >= 20 ? 2 : 1;
+    for (int y = -radius; y <= radius; ++y) {
+        int span = radius - (abs(y) == radius && radius == 2);
+        line(c.surface, at(eye, -span, y, 1), at(eye, span, y, 1), 0x0842);
+    }
+    Point glint = at(eye, -1, -1, c.direction);
+    line(c.surface, glint, glint, 0xffff);
+    if (radius == 2) line(c.surface, at(eye, -1, 2, 1), at(eye, 1, 2, 1), 0xffff);
+}
+
 static void draw_classic(FishCanvas c, const Fish *fish)
 {
     const uint8_t *g = fish->genome;
@@ -373,85 +498,11 @@ static void draw_classic(FishCanvas c, const Fish *fish)
     Point fin[] = {top, classic_point(c, -l / 8 + c.pose.fins[0] / 2,
                                       -h / 2 - 3 - c.pose.fins[0] / 2),
                    classic_point(c, -l / 5, -h / 3)};
-    polygon(c.surface, tail, 4, accent);
-    polygon(c.surface, fin, 3, accent);
-    polygon(c.surface, body, 6, primary);
-    line(c.surface, classic_point(c, -l / 8, 1),
-         classic_point(c, l / 9, 1), accent);
-    line(c.surface, classic_point(c, l / 4, -1),
-         classic_point(c, l / 4 + 1, -1), 0xffff);
-}
-
-static bool marking(Mark pattern, int x, int y, int variant)
-{
-    const int shift = (variant * 5) % 17;
-    switch (pattern) {
-        case MARK_SPECKLE:
-            return ((x + 39 + shift) % (7 + (variant & 1)) < 2) &&
-                   ((y + 28 + x / 3 + variant) % 6 < (variant % 3 == 0 ? 2 : 1));
-        case MARK_STRIPE: return (x + 45 + y / 2 + shift) % (7 + variant % 3) < 2;
-        case MARK_BAND: return (x + 53 + y / 3 + shift) % (17 + variant % 3) < 4;
-        case MARK_PHOTOPHORE: return y > 2 && y < 8 && (x + 41 + variant) % (5 + variant % 3) < 2;
-        case MARK_SCALE: return ((x + 42 + shift + (y + 20) / 3 * 2) % 8 < 2) && ((y + 24) % 6 < 3);
-        case MARK_LINE: return abs(y - (variant % 5 - 2) - x / 12) < 2 && x > -26 && x < 15;
-        case MARK_PATCH:
-            return (x + 47 + shift + y * y / 25) % (16 + variant % 3) < 5 && (y + 22 + variant) % 14 < 9;
-        case MARK_RIB: return x < 11 && y >= -6 && (y + 24 + x / 3 + variant) % 6 < 2;
-    }
-    return false;
-}
-
-static void project_path(FishCanvas c, const Path *path, Point *points)
-{
-    for (unsigned i = 0; i < path->count; ++i) {
-        DesignPoint p = path->points[i];
-        points[i] = project(c, p.x, p.y);
-    }
-}
-
-static void outline_path(FishCanvas c, const Path *path, uint16_t color)
-{
-    Point points[12];
-    project_path(c, path, points);
-    polygon(c.surface, points, path->count, color);
-}
-
-static void draw_body(FishCanvas c, const Path *path, Ink ink, int variant, Mark pattern)
-{
-    Point points[12];
-    project_path(c, path, points);
-    int top = c.surface.last, bottom = c.surface.first - 1;
-    for (unsigned i = 0; i < path->count; ++i) {
-        if (points[i].y < top) top = points[i].y;
-        if (points[i].y > bottom) bottom = points[i].y;
-    }
-    if (top < c.surface.first) top = c.surface.first;
-    if (bottom >= c.surface.last) bottom = c.surface.last - 1;
-    for (int y = top; y <= bottom; ++y) {
-        int crossings[12], count = 0;
-        for (unsigned i = 0; i < path->count; ++i) {
-            Point a = points[i], b = points[(i + 1) % path->count];
-            if ((a.y > y) == (b.y > y)) continue;
-            int x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
-            int j = count++;
-            while (j > 0 && crossings[j - 1] > x) {
-                crossings[j] = crossings[j - 1];
-                --j;
-            }
-            crossings[j] = x;
-        }
-        for (int i = 0; i + 1 < count; i += 2) {
-            int left = crossings[i] < 0 ? 0 : crossings[i];
-            int right = crossings[i + 1] >= c.surface.width ? c.surface.width - 1 : crossings[i + 1];
-            uint16_t *row = c.surface.pixels + (y - c.surface.first) * c.surface.width;
-            for (int x = left; x <= right; ++x) {
-                int sx = (x - c.origin.x) * c.direction * 64 / c.length;
-                int sy = (y - c.origin.y - body_lift(c, sx)) * 32 / c.height;
-                if (marking(pattern, sx, sy, variant)) row[x] = ink_at(c.surface, x, sy % 4 == 0 ? ink.shade : ink.mark);
-            }
-        }
-    }
-    polygon(c.surface, points, path->count, ink.outline);
+    Ink ink = {primary, 0x2108, accent};
+    paint_shape(c, tail, 4, ink, 0, MARK_LINE, true);
+    paint_shape(c, fin, 3, ink, 0, MARK_LINE, true);
+    paint_shape(c, body, 6, ink, g[1], MARK_BAND, false);
+    draw_eye(c, classic_point(c, l / 4, -1));
 }
 
 static void detail_line(FishCanvas c, int x, int y, int next_x, int next_y, uint16_t color)
@@ -481,7 +532,7 @@ static void draw_tail(FishCanvas c, const FishDesign *style, Ink ink, int shape)
         tail.points[i].x = root + dx + tip * ((shape & 1) * 3 + fold);
         tail.points[i].y = clamp(dy * spread / 16 + tip * c.pose.tail, -FIN_LIMIT, FIN_LIMIT);
     }
-    outline_path(c, &tail, ink.mark);
+    paint_fin(c, &tail, ink);
     if (style->tail == TAIL_FAN || style->tail == TAIL_VEIL) {
         int reach = style->tail == TAIL_VEIL ? 13 : 9;
         int width = style->tail == TAIL_VEIL ? 12 : 6;
@@ -500,7 +551,7 @@ static void draw_detail(FishCanvas c, const FishDesign *style, Ink ink, int vari
             for (int x = -17; x <= 7; x += 10) {
                 int rake = (x < -7 ? c.pose.fins[0] : c.pose.fins[1]) / 2;
                 Path fin = {4, {{x,-7},{x+3+rake,-13-(variant&1)-rake},{x+6+rake,-14-rake},{x+9,-8}}};
-                outline_path(c, &fin, ink.mark);
+                paint_fin(c, &fin, ink);
             }
             detail_line(c, 24, 4, 23 + c.pose.flick, 12, ink.mark);
             break;
@@ -566,16 +617,13 @@ static void draw_fish(FishCanvas c, const Fish *fish, double seconds)
         return;
     }
     const FishDesign *style = &designs[g[1]];
-    Gradient gradient;
-    Ink ink = {0xef9f, 0xc618, 0xffdf};
+    FinishPaint paint;
+    Ink ink = {BASE, EDGE, LIGHT};
     if (g[4] >= FISH_STANDARD_COLORWAYS) {
-        const Finish *finish = &finishes[g[4] - FISH_STANDARD_COLORWAYS];
-        int phase = (int)fmod(seconds * HUE_TURN / 8 + g[11] * 5, HUE_TURN);
-        gradient = (Gradient){
-            .left = c.origin.x - c.length / 2 - 2, .right = c.origin.x + c.length / 2 + 2,
-            .direction = c.direction, .phase = phase, .solid = hue_color(phase), .finish = finish
-        };
-        c.surface.gradient = &gradient;
+        unsigned phase = (unsigned)(seconds * 8) + g[11];
+        paint = (FinishPaint){c.origin, c.direction, c.length, (int)(phase & 63),
+                              &finishes[g[4] - FISH_STANDARD_COLORWAYS]};
+        c.surface.paint = &paint;
     } else {
         ink = standard_ink(style, g[4]);
     }
@@ -592,16 +640,21 @@ static void draw_fish(FishCanvas c, const Fish *fish, double seconds)
                                      -FIN_LIMIT, FIN_LIMIT);
             fin.points[p].x += ((shape & 2) ? 2 : 0) + flap * reach / fin.count;
         }
-        outline_path(c, &fin, ink.mark);
+        paint_fin(c, &fin, ink);
     }
-    draw_body(c, &style->body, ink, pattern, style->pattern);
+    Point body[12];
+    project_path(c, &style->body, body);
+    paint_shape(c, body, style->body.count, ink, pattern, style->pattern, false);
+    if (style->detail != DETAIL_CURL && c.height >= 14) {
+        int beat = c.pose.fins[0] / 2;
+        Path flipper = {4, {{8,0}, {2,1}, {-3,6+beat}, {5,5+beat}}};
+        paint_fin(c, &flipper, ink);
+    }
     draw_detail(c, style, ink, pattern);
     int eye_x = style->detail == DETAIL_CURL ? 12 : 17;
     int eye_y = style->detail == DETAIL_CURL ? -16 : -4;
-    Point eye = project(c, eye_x, eye_y);
-    line(c.surface, (Point){eye.x - 1, eye.y}, (Point){eye.x + 1, eye.y}, 0x0842);
-    line(c.surface, eye, eye, 0xffff);
-    if (c.surface.gradient) {
+    draw_eye(c, project(c, eye_x, eye_y));
+    if (c.surface.paint) {
         double clock = seconds * 0.85 + g[11] * 0.13;
         unsigned tick = (unsigned)clock;
         double pulse = (clock - tick) / 0.24;
@@ -616,7 +669,7 @@ static void draw_fish(FishCanvas c, const Fish *fish, double seconds)
             int radius = pulse < 0.18 ? 0 : pulse < 0.50 ? 2 : pulse < 0.77 ? 1 : 0;
             uint16_t peak = pulse < 0.55 ? 0xffff : pulse < 0.83 ? 0xbdf7 : 0x7bef;
             Surface sparkle = c.surface;
-            sparkle.gradient = NULL;
+            sparkle.paint = NULL;
             line(sparkle, anchor, anchor, peak);
             if (radius) {
                 uint16_t rays = pulse < 0.55 ? 0xbdf7 : 0x7bef;
@@ -940,7 +993,9 @@ static void bubble(Surface s, int x, int y, int radius, uint16_t color)
     Point ring[] = {{x-cut,y-radius},{x+cut,y-radius},{x+radius,y-cut},{x+radius,y+cut},
                     {x+cut,y+radius},{x-cut,y+radius},{x-radius,y+cut},{x-radius,y-cut}};
     polygon(s, ring, 8, color);
-    line(s, ring[0], ring[0], 0x9d37);
+    line(s, ring[7], ring[0], 0x86ff);
+    line(s, ring[0], ring[0], 0xffff);
+    if (radius >= 3) line(s, ring[3], ring[4], 0x24d7);
 }
 
 #include "decor.inc"
@@ -951,9 +1006,13 @@ static void sand_and_bubbles(Surface s, int height, int bed, double seconds)
     for (int y = s.first > floor_y ? s.first : floor_y; y < s.last; ++y) {
         uint16_t *row = s.pixels + (y - s.first) * s.width;
         for (int x = 0; x < s.width; ++x) {
-            uint32_t grain = mix((unsigned)x + (unsigned)y * 937u);
-            row[x] = y == floor_y ? 0xac8c : grain % 11 == 0 ? 0x9c6f
-                                           : grain % 5 == 0 ? 0x7349 : 0x4a46;
+            // Stagger the pixels into small clumps of sand with a sunlit lip.
+            int depth = y - floor_y;
+            unsigned cell = (unsigned)(x + (depth / 2 % 2) * 3) / 2;
+            uint32_t grain = mix(cell + (unsigned)(depth / 2) * 937u);
+            if (depth == 0) row[x] = grain % 4 ? 0xff30 : 0xfda8;
+            else if (depth < 3) row[x] = grain % 5 ? 0xe4c6 : 0xff30;
+            else row[x] = grain % 7 == 0 ? 0xe4c6 : grain % 4 == 0 ? 0x6928 : 0x9a84;
         }
     }
 

@@ -70,30 +70,20 @@ final class GuestFirmware: ObservableObject {
     }
 
     private nonisolated static func template() throws -> Data {
-        guard let esptool = Serial.esptool(at: FirmwareImage.buildRoot) else {
-            throw FirmwareError("Install esptool to prepare virtual flash, or provide a full flash BIN.")
+        let local = FirmwareImage.buildRoot.appendingPathComponent("firmware-qemu")
+        let folder = Bundle.main.url(forResource: "esp32-boot", withExtension: nil) ?? local
+        let files = [(0x1000, "bootloader/bootloader.bin", 0x8000),
+                     (0x8000, "partition_table/partition-table.bin", 0x9000),
+                     (0x3e0000, "ota_data_initial.bin", 0x3e2000)]
+        var data = Data(repeating: 0xff, count: capacity)
+        for (start, name, limit) in files {
+            guard let part = try? Data(contentsOf: folder.appendingPathComponent(name)),
+                  !part.isEmpty, part.count <= limit - start else {
+                throw FirmwareError("Missing or invalid " + name + ". Build the qemu profile first.")
+            }
+            data.replaceSubrange(start..<(start + part.count), with: part)
         }
-        let firmware = FirmwareImage.buildRoot.appendingPathComponent("firmware-qemu")
-        let args = try? String(contentsOf: firmware.appendingPathComponent("flash_args"), encoding: .utf8)
-        guard args?.split(whereSeparator: \.isNewline).contains("0x120000 fishery.bin") == true else {
-            throw FirmwareError("Build the current qemu profile or provide a full flash BIN.")
-        }
-        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bin")
-        defer { try? FileManager.default.removeItem(at: output) }
-        let job = Process()
-        let pipe = Pipe()
-        job.executableURL = URL(fileURLWithPath: esptool)
-        job.currentDirectoryURL = firmware
-        job.arguments = ["--chip", "esp32", "merge_bin", "--fill-flash-size", "4MB", "-o", output.path, "@flash_args"]
-        job.standardOutput = pipe
-        job.standardError = pipe
-        try job.run()
-        let report = pipe.fileHandleForReading.readDataToEndOfFile()
-        job.waitUntilExit()
-        guard job.terminationStatus == 0 else {
-            throw FirmwareError("Could not prepare virtual flash. " + String(decoding: report, as: UTF8.self).suffix(500))
-        }
-        return try Data(contentsOf: output)
+        return data
     }
 
     func start() throws {

@@ -12,7 +12,8 @@ import time
 root = Path(__file__).resolve().parents[1]
 size = sys.argv[1] if len(sys.argv) > 1 else "240"
 w, h = {"240": (240, 240), "135": (135, 240), "172": (172, 320)}[size]
-profile = "qemu" if size == "240" else f"qemu-{size}"
+dev = "--dev" in sys.argv[2:]
+profile = ("qemu" if size == "240" else f"qemu-{size}") + ("-dev" if dev else "")
 firmware = Path(os.environ.get("FISHERY_TEST_FIRMWARE", root / ".build" / f"firmware-{profile}")).resolve()
 battery = int(os.environ.get("FISHERY_TEST_BATTERY", "100"))
 qemu = os.environ.get("QEMU_ESP32", "qemu-system-xtensa")
@@ -82,7 +83,8 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                         assert f"FISH={index} " in state, state
 
                 device = request("DEVICE", "DEVICE ")
-                match = re.fullmatch(r"DEVICE FW=0\.5\.0 UUID=([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) USED=(\d+) FREE=(\d+)", device)
+                version = "0.7.0-dev" if dev else "0.7.0"
+                match = re.fullmatch("DEVICE FW=" + re.escape(version) + r" UUID=([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) USED=(\d+) FREE=(\d+)", device)
                 assert match, device
                 uuid, used, free = match.groups()
                 assert int(used) > 0 and int(free) > int(used)
@@ -121,7 +123,22 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                     assert packet("A") == with_kind(sent, "A")
                     assert request("GET", "FISH1") == removed  # A replay cannot resurrect a fish.
                     return
-                assert len(snapshot) == 155
+                assert snapshot == "FISH1:d2" + "0" * 31, snapshot
+                # Exercise the new screen before loading a legacy six-fish fixture.
+                keys("HOLD")
+                if dev:
+                    keys("LEFT")
+                keys("OK")
+                screen("FISHING")
+                keys("LEFT", "RIGHT", "OK", "OK", "HOLD")
+                screen("HOME")
+                if dev:
+                    keys("RIGHT")
+                keys("HOLD")
+                assert request("GET", "FISH1") == snapshot
+                fixture = "FISH1" + "".join(f"02{i:02x}2814000000{i:02x}{i + 11:08x}0" for i in range(6))
+                assert request(f"PUT {snapshot} {fixture}", "OK ") == "OK SAVED"
+                snapshot = fixture
                 screen("AQUARIUM")
                 keys("OK", "LEFT")
                 screen("COLLECTION", index=5)
@@ -137,12 +154,29 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                 screen("COLLECTION")
                 keys("HOLD")
                 screen("AQUARIUM")
-                keys("HOLD", "RIGHT", "OK")
+                keys("HOLD")
+                if dev:
+                    keys("OK")
+                    screen("SERIAL")
+                    keys("OK", "LEFT", "RIGHT", "OK", "HOLD", "RIGHT", "OK")
+                    screen("FLASH")
+                    keys("RIGHT", "OK", "RIGHT")
+                    assert "ITEM=1 " in request("UI", "UI ")
+                    keys("OK", "HOLD")
+                    assert request("GET", "FISH1") == remaining
+                else:
+                    keys("RIGHT")
+                keys("RIGHT", "RIGHT", "OK")
                 screen("SETTINGS")
                 keys("RIGHT", "OK")
                 screen("SETTINGS", "RU")
-                keys("HOLD", "RIGHT", "OK")
+                keys("RIGHT", "RIGHT", "OK")
+                assert "ITEM=3 " in request("UI", "UI ")
+                keys("HOLD", "LEFT" if dev else "RIGHT", "OK")
                 screen("DEVICE", "RU")
+                keys("RIGHT", "RIGHT", "OK")
+                assert "ITEM=2 " in request("UI", "UI ")
+                keys("LEFT", "LEFT")
                 keys("OK")
                 screen("DEVICE", "RU")
                 assert request("KEY BAD", "ERR ") == "ERR KEY"
@@ -185,7 +219,11 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                 keys("HOLD")
                 screen("AQUARIUM", "RU")
 
-                keys("HOLD", "RIGHT", "OK")
+                keys("HOLD")
+                if dev:
+                    keys("RIGHT", "RIGHT", "RIGHT", "OK")
+                else:
+                    keys("LEFT", "LEFT", "OK")
                 screen("DECOR", "RU")
                 keys("OK", "RIGHT", "HOLD")
                 screen("DECOR", "RU")
@@ -202,7 +240,7 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                 without_decor = next_text
                 next_text += ":d1" + "53333333" + "000f" + "00" * 9
                 assert request(f"PUT {without_decor} {next_text}", "OK ") == "OK SAVED"
-                keys("LEFT", "OK")
+                keys("LEFT", "LEFT", "LEFT", "LEFT", "OK")
                 screen("PLACE", "RU")
                 keys("OK")
                 screen("DECOR", "RU")

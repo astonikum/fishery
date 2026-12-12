@@ -8,8 +8,8 @@
 #define FISH_MAX 32
 #define FISH_GENOME 12
 enum { FISH_VARIANT_COUNT = 32, FISH_STANDARD_COLORWAYS = 8, FISH_COLORWAY_COUNT = 15 };
-enum { DECOR_TALL_KELP = 8, DECOR_KINDS = 9, DECOR_SLOTS = 11 };
-enum { FISH_SNAPSHOT_CAP = 5 + FISH_MAX * (2 * FISH_GENOME + 1) + 3 + DECOR_KINDS + 2 * DECOR_SLOTS + 1 };
+enum { DECOR_TALL_KELP = 8, DECOR_CRYSTAL = 9, DECOR_AMBER, DECOR_FOSSIL, DECOR_KINDS, DECOR_LIMIT = 99, DECOR_SLOTS = 11 };
+enum { FISH_SNAPSHOT_CAP = 5 + FISH_MAX * (2 * FISH_GENOME + 1) + 3 + 2 * DECOR_KINDS + 2 * DECOR_SLOTS + 1 };
 
 typedef struct {
     uint8_t genome[FISH_GENOME];
@@ -37,6 +37,7 @@ typedef struct {
 int fish_panel_count(void);
 FishPanel fish_panel(int index);
 const char *fish_name(const Fish *fish);
+void fish_generate_design(Fish *fish, uint32_t seed, unsigned design);
 void fish_generate(Fish *fish, uint32_t seed);
 void fish_demo(Tank *tank);
 bool fish_decode(const char *text, Tank *tank);

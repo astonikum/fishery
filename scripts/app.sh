@@ -17,7 +17,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Fishery</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.5.0</string>
+  <key>CFBundleShortVersionString</key><string>0.7.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -27,5 +27,15 @@ if tool="$(command -v esptool)"; then
     /usr/libexec/PlistBuddy -c "Add :FisheryEsptool string $tool" "$app/Contents/Info.plist"
 fi
 bash scripts/macos/qemu-controls.sh "$app/Contents/MacOS"
+for profile in qemu qemu-dev qemu-135 qemu-135-dev qemu-172 qemu-172-dev; do
+    source_dir=".build/firmware-$profile"
+    [[ -f "$source_dir/ota_data_initial.bin" ]] || continue
+    boot="$app/Contents/Resources/esp32-boot"
+    mkdir -p "$boot/bootloader" "$boot/partition_table"
+    for file in bootloader/bootloader.bin partition_table/partition-table.bin ota_data_initial.bin; do
+        cp "$source_dir/$file" "$boot/$file"
+    done
+    break
+done
 codesign --force --sign - "$app"
 open "$app"

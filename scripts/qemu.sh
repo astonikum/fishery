@@ -6,7 +6,7 @@ flash="${FISHERY_QEMU_FLASH:-$root/.build/aquarium-qemu.flash}"
 [[ "$flash" = /* ]] || flash="$root/$flash"
 qemu="${QEMU_ESP32:-qemu-system-xtensa}"
 profile="${FISHERY_QEMU_PROFILE:-qemu}"
-case "$profile" in qemu|qemu-135|qemu-172) ;; *) exit 2 ;; esac
+case "${profile%-dev}" in qemu|qemu-135|qemu-172) ;; *) exit 2 ;; esac
 firmware="$root/.build/firmware-$profile"
 if [[ ! -f "$flash" ]]; then
     cd "$firmware"

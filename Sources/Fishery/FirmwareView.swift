@@ -16,6 +16,7 @@ struct FirmwareView: View {
     @State private var address = "0x120000"
     @State private var message = ""
     @State private var bundled = false
+    @State private var dev = false
 
     private var virtual: Bool { device.type == .virtual }
     private var erasesGuest: Bool { virtual && guest.installed && !application }
@@ -35,12 +36,22 @@ struct FirmwareView: View {
     var body: some View {
         Form {
             Section("Firmware source") {
+                Picker("Fishery edition", selection: $dev) {
+                    Text("Standard").tag(false)
+                    Text("Dev").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .disabled(busy)
+                if dev {
+                    Text("Developer menu with Serial Reader and Flash Reader.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("Choose BIN…") { picking = true }
                     if virtual {
                         Button("Use local QEMU build") {
                             perform {
-                                let profile = device.panel == 1 ? "qemu-135" : device.panel == 2 ? "qemu-172" : "qemu"
+                                let profile = (device.panel == 1 ? "qemu-135" : device.panel == 2 ? "qemu-172" : "qemu") + (dev ? "-dev" : "")
                                 let file = FirmwareImage.buildRoot.appendingPathComponent("firmware-\(profile)/fishery.bin")
                                 guard FileManager.default.fileExists(atPath: file.path) else {
                                     throw FirmwareError("Build the virtual firmware with scripts/build-firmware.sh \(profile) first.")
@@ -51,7 +62,7 @@ struct FirmwareView: View {
                     } else {
                         Button("Use local Fishery build") {
                             perform {
-                                guard let folder = FirmwareImage.localBuildDirectory(panel: device.panel) else {
+                                guard let folder = FirmwareImage.localBuildDirectory(panel: device.panel, dev: dev) else {
                                     throw FirmwareError("Select an ESP32 upload profile.")
                                 }
                                 image = try FirmwareImage(file: folder.appendingPathComponent("fishery.bin"))
@@ -130,12 +141,8 @@ struct FirmwareView: View {
         .onAppear {
             if image == nil && !virtual { address = "0x10000" }
         }
-        .onChange(of: device.panel) { _, _ in
-            if bundled {
-                image = nil
-                bundled = false
-            }
-        }
+        .onChange(of: device.panel) { _, _ in resetSource() }
+        .onChange(of: dev) { _, _ in resetSource() }
         .fileImporter(isPresented: $picking, allowedContentTypes: [UTType(filenameExtension: "bin") ?? .data]) { result in
             perform {
                 let url = try result.get()
@@ -165,8 +172,16 @@ struct FirmwareView: View {
         if application {
             let knownFisheryRelease = asset?.browser_download_url.path.lowercased()
                 .hasPrefix("/astonikum/fishery/releases/") == true
-            address = virtual || knownFisheryRelease ? "0x120000" : "0x10000"
+            address = virtual || knownFisheryRelease || image.name.hasPrefix("fishery-") ? "0x120000" : "0x10000"
         }
+    }
+
+    private func resetSource() {
+        image = nil
+        bundled = false
+        assets = []
+        assetID = nil
+        message = ""
     }
 
     private func findAssets() {
@@ -176,12 +191,18 @@ struct FirmwareView: View {
         assets = []
         assetID = nil
         work(whileFlashing: true) {
-            assets = try await FirmwareImage.assets(from: url)
+            let found = try await FirmwareImage.assets(from: url)
             let panel = device.panel == 1 ? 135 : device.panel == 2 ? 172 : 240
-            let preferred = virtual
-                ? "fishery-virtual-\(panel)\(guest.installed ? "" : "-full").bin"
-                : "fishery-\(panel).bin"
-            assetID = (assets.first { $0.name == preferred } ?? assets.first)?.id
+            let prefix = virtual ? "fishery-virtual-" : "fishery-"
+            let suffix = dev ? "-dev.bin" : ".bin"
+            assets = found.filter { asset in
+                let name = asset.name.lowercased()
+                guard name.hasPrefix("fishery-") else { return true }
+                return name.hasPrefix("fishery-virtual-") == virtual &&
+                       !name.hasSuffix("-full.bin") && name.hasSuffix("-dev.bin") == dev
+            }
+            guard !assets.isEmpty else { throw FirmwareError("No matching BIN for this board and edition.") }
+            assetID = (assets.first { $0.name == prefix + String(panel) + suffix } ?? assets.first)?.id
         }
     }
 
@@ -193,7 +214,7 @@ struct FirmwareView: View {
     private func install() {
         guard canUpload else { return }
         if bundled {
-            serial.upload(panel: device.panel, to: serial.path)
+            serial.upload(panel: device.panel, dev: dev, to: serial.path)
             return
         }
         guard let offset, let image else { return }

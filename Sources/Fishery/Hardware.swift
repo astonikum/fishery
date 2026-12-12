@@ -192,7 +192,8 @@ struct Hardware: View {
     @ViewBuilder private var decorEditor: some View {
         if let tank = Collection.decode(draft) {
             let names = ["Ribbon kelp", "Golden kelp", "Blue kelp", "Treasure chest",
-                         "Skull", "Rocks", "Coral", "Pearl shell", "Tall kelp"]
+                         "Skull", "Rocks", "Coral", "Pearl shell", "Tall kelp",
+                         "Crystal", "Amber", "Ammonite"]
             List(0..<Int(DECOR_KINDS), id: \.self) { index in
                 decorRow(tank, Int32(index), names[index])
             }
@@ -228,7 +229,7 @@ struct Hardware: View {
             Stepper("×\(total)", value: Binding(get: { total }, set: { value in
                 guard var next = Collection.decode(draft), decor_set_total(&next, kind, value) else { return }
                 serial.draft = Collection.encode(next)
-            }), in: placed...9).fixedSize()
+            }), in: placed...Int32(DECOR_LIMIT)).fixedSize()
             Button {
                 guard var next = Collection.decode(draft) else { return }
                 decor_clear(&next, kind)

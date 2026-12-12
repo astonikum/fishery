@@ -332,8 +332,8 @@ final class Serial: ObservableObject {
         send("PUT \(snapshot) \(text)")
     }
 
-    func upload(panel: Int, to path: String) {
-        guard !flashing, let firmware = FirmwareImage.localBuildDirectory(panel: panel) else { return }
+    func upload(panel: Int, dev: Bool = false, to path: String) {
+        guard !flashing, let firmware = FirmwareImage.localBuildDirectory(panel: panel, dev: dev) else { return }
         let buildRoot = FirmwareImage.buildRoot
         let profile = firmware.lastPathComponent.dropFirst("firmware-".count)
         guard FileManager.default.fileExists(atPath: firmware.appendingPathComponent("flash_args").path) else {

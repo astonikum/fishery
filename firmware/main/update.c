@@ -27,10 +27,15 @@ void update_confirm_boot(void) {}
 #include <stdio.h>
 #include <string.h>
 
+#ifdef FISH_DEV
+#define BIN_SUFFIX "-dev.bin"
+#else
+#define BIN_SUFFIX ".bin"
+#endif
 static const char *const urls[] = {
-    "https://github.com/Astonikum/fishery/releases/latest/download/fishery-240.bin",
-    "https://github.com/Astonikum/fishery/releases/latest/download/fishery-135.bin",
-    "https://github.com/Astonikum/fishery/releases/latest/download/fishery-172.bin",
+    "https://github.com/Astonikum/fishery/releases/latest/download/fishery-240" BIN_SUFFIX,
+    "https://github.com/Astonikum/fishery/releases/latest/download/fishery-135" BIN_SUFFIX,
+    "https://github.com/Astonikum/fishery/releases/latest/download/fishery-172" BIN_SUFFIX,
 };
 static const char *tag = "fishery-update";
 static atomic_int status = FISH_UPDATE_IDLE;
@@ -193,13 +198,21 @@ void update_release_network(void)
     retry_at = 0;
 }
 
+static bool parse_version(const char *version, unsigned parts[3])
+{
+    int end = 0;
+    if (sscanf(version, "%u.%u.%u%n", &parts[0], &parts[1], &parts[2], &end) != 3 || !end) return false;
+#ifdef FISH_DEV
+    return !strcmp(version + end, "-dev");
+#else
+    return !version[end];
+#endif
+}
+
 static bool newer(const char *candidate, const char *current)
 {
     unsigned a[3], b[3];
-    char extra;
-    if (sscanf(candidate, "%u.%u.%u%c", &a[0], &a[1], &a[2], &extra) != 3 ||
-        sscanf(current, "%u.%u.%u%c", &b[0], &b[1], &b[2], &extra) != 3)
-        return false;
+    if (!parse_version(candidate, a) || !parse_version(current, b)) return false;
     for (int i = 0; i < 3; ++i)
         if (a[i] != b[i]) return a[i] > b[i];
     return false;

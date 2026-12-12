@@ -389,8 +389,11 @@ struct Display: View {
         case FISH_HOME: "Main menu"
         case FISH_COLLECTION: "Collection"
         case FISH_ACTIONS: "Fish actions"
-        case FISH_SETTINGS: "Device language"
-        case FISH_DEVICE: "Device information"
+        case FISH_SETTINGS: "Settings and saved configuration"
+        case FISH_DEVICE: "Firmware information"
+        case FISH_SERIAL: "Serial Reader"
+        case FISH_FLASH: "Flash Reader"
+        case FISH_FISHING: "Fishing"
         default: "Aquarium display"
         }
     }
@@ -419,7 +422,12 @@ struct Display: View {
             }
         }
         if monochrome {
-            for i in pixels.indices where pixels[i] != 0 { pixels[i] = 0xffff }
+            // Dark menu panels must stay black on the single-bit display.
+            for i in pixels.indices {
+                let rgb = Int(pixels[i])
+                let light = 3 * (rgb >> 11) + 3 * ((rgb >> 5) & 63) + (rgb & 31)
+                pixels[i] = light >= 112 ? 0xffff : 0
+            }
         }
         if menu.screen == FISH_AQUARIUM, passages.first?.solo != true {
             for portal in portals {

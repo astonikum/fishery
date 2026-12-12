@@ -9,7 +9,7 @@ struct FirmwareError: LocalizedError {
 struct FirmwareImage {
     static let buildRoot = Bundle.main.bundleURL.deletingLastPathComponent()
     static let projectRepository = "https://github.com/Astonikum/fishery"
-    static let builtInVersion = "0.5.0"
+    static let builtInVersion = "0.7.0"
     static let maxBytes = 16 * 1024 * 1024
     let name: String
     let data: Data
@@ -21,10 +21,10 @@ struct FirmwareImage {
         var id: Int { offset }
     }
 
-    static func localBuildDirectory(panel: Int) -> URL? {
+    static func localBuildDirectory(panel: Int, dev: Bool = false) -> URL? {
         let profiles = [240, 135, 172]
         guard profiles.indices.contains(panel) else { return nil }
-        return buildRoot.appendingPathComponent("firmware-\(profiles[panel])")
+        return buildRoot.appendingPathComponent("firmware-\(profiles[panel])" + (dev ? "-dev" : ""))
     }
 
     init(file: URL, name: String? = nil) throws {

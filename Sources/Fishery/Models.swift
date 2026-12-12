@@ -307,9 +307,7 @@ final class Workspace: ObservableObject {
         let device = Device(name: name, kind: kind)
         do {
             if kind == .virtual {
-                let text = devices.isEmpty ? Collection.demo() : (0..<3).reduce("FISH1") { text, _ in
-                    Collection.addingFish(to: text)
-                }
+                let text = Collection.encode(Tank())
                 try writeSnapshot(text, on: device.id)
                 menus[device.id] = virtualMenu(device)
             }
@@ -637,6 +635,11 @@ final class Workspace: ObservableObject {
     }
 
     private func checkProximity() {
+        for (id, state) in menus where state.screen == FISH_FISHING {
+            var menu = state
+            fish_ui_tick(&menu, ProcessInfo.processInfo.systemUptime)
+            menus[id] = menu
+        }
         let now = ProcessInfo.processInfo.systemUptime - startedAt
         let (onScreen, seams) = connectionsOnScreen()
         // Keep QEMU out of the legacy local snapshot animation and USB radio pairs.

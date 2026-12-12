@@ -6,12 +6,6 @@
 
 static uint16_t full[240 * 320], stripes[240 * 320];
 
-static bool chromatic(uint16_t pixel)
-{
-    int r = (pixel >> 11) * 2, g = (pixel >> 5) & 63, b = (pixel & 31) * 2;
-    return abs(r - g) > 5 || abs(g - b) > 5 || abs(r - b) > 5;
-}
-
 static void check_swim_spacing(void)
 {
     Tank pair;
@@ -132,35 +126,45 @@ static void check_portal(void)
     assert((stripes[0] >> 11) == 31 && (stripes[0] & 31) > 0);
 }
 
-static void check_hue_finishes(Tank tank)
+static void check_finishes(Tank tank)
 {
+    enum { W = 80, H = 56 };
     uint8_t *g = tank.items[0].genome;
-    g[1] = 0;
+    g[1] = 1;
     g[11] = 0;
-    g[4] = FISH_COLORWAY_COUNT - 2;
-    uint16_t colors[6];
-    for (int step = 0; step < 6; ++step) {
-        fish_thumbnail_frame(&tank, 80, 56, step * 8.0 / 6, full);
-        colors[step] = 0;
-        for (int i = 0; i < 80 * 56; ++i) {
-            if (!chromatic(full[i])) continue;
-            if (colors[step] == 0) colors[step] = full[i];
-            assert(full[i] == colors[step]);
+    uint16_t edges[8];
+    for (int finish = FISH_STANDARD_COLORWAYS; finish < FISH_COLORWAY_COUNT; ++finish) {
+        g[4] = finish;
+        for (int step = 0; step < 8; ++step) {
+            double now = step + 0.5;
+            uint16_t colors[8 * 5] = {0};
+            int count = 0;
+            fish_thumbnail_frame(&tank, W, H, now, full);
+            for (int i = 0; i < W * H; ++i) {
+                uint16_t pixel = full[i];
+                if (!pixel || pixel == 0xffff || pixel == 0x0842 || pixel == 0xbdf7 || pixel == 0x7bef) continue;
+                int j = 0;
+                while (j < count && colors[j] != pixel) ++j;
+                if (j == count) {
+                    assert(count < 8 * 5);
+                    colors[count++] = pixel;
+                }
+            }
+            if (finish == FISH_COLORWAY_COUNT - 1) assert(count >= 16);
+            else assert(count >= 3 && count <= 5);
+            if (finish == FISH_COLORWAY_COUNT - 2) {
+                // All eight hue palettes retain distinct outlines and body colors.
+                edges[step] = colors[0];
+                for (int i = 0; i < step; ++i) assert(edges[i] != edges[step]);
+            }
+            memset(full, 0, W * H * sizeof(*full));
+            memset(stripes, 0, W * H * sizeof(*stripes));
+            fish_draw_sprite(&tank.items[0], W, 0, H, 40, 28, 100, now, full);
+            for (int y = 0; y < H; y += 7)
+                fish_draw_sprite(&tank.items[0], W, y, 7, 40, 28, 100, now, stripes + W * y);
+            assert(!memcmp(full, stripes, W * H * sizeof(*full)));
         }
-        assert(colors[step]);
-        for (int i = 0; i < step; ++i) assert(colors[step] != colors[i]);
     }
-
-    g[4] = FISH_COLORWAY_COUNT - 1;
-    fish_thumbnail_frame(&tank, 80, 56, 1, full);
-    uint16_t first = 0;
-    int varied = 0;
-    for (int i = 0; i < 80 * 56; ++i) {
-        if (!chromatic(full[i])) continue;
-        if (!first) first = full[i];
-        if (full[i] != first) ++varied;
-    }
-    assert(varied > 50);
 }
 
 static void check_menu(void)
@@ -206,8 +210,9 @@ static void check_menu(void)
         for (int x = 0; x < W; ++x) {
             int i = y * W + x;
             if (x >= 38 || y >= 18) assert(full[i] == stripes[i]);
-            else if (x >= 36 || y >= 16) assert(stripes[i] == stripes[36] && stripes[i] != 0);
-            else if (x < 2 || y < 2 || x >= 34 || y >= 14) assert(stripes[i] == 0);
+            else if (y >= 16 && x < 36) assert(stripes[i] == 0x9db2);
+            else if (x >= 36) assert(stripes[i] == stripes[36] && stripes[i] != 0);
+            else if (x < 2 || y < 2 || x >= 34 || y >= 14) assert(stripes[i] == 0x0841);
         }
     }
 
@@ -228,6 +233,8 @@ static void check_menu(void)
     fish_ui_key(&ui, &tank, FISH_HOLD, time);
     assert(ui.screen == FISH_HOME);
     fish_ui_key(&ui, &tank, FISH_RIGHT, time);
+    fish_ui_key(&ui, &tank, FISH_RIGHT, time);
+    fish_ui_key(&ui, &tank, FISH_RIGHT, time);
     fish_ui_key(&ui, &tank, FISH_OK, time);
     assert(ui.screen == FISH_SETTINGS);
     fish_ui_key(&ui, &tank, FISH_RIGHT, time);
@@ -245,7 +252,7 @@ static void check_menu(void)
             fish_ui_render(&ui, &tank, W, H, row, 8, time + 1, time, -1, "0.2.0", stripes + row * W);
         assert(memcmp(full, stripes, W * H * sizeof(*full)) == 0);
         int visible = 0;
-        for (int i = 0; i < W * H; ++i) visible += full[i] != 0;
+        for (int i = 0; i < W * H; ++i) visible += full[i] != 0 && full[i] != 0x0841 && full[i] != 0x1082;
         assert(visible >= 100);
     }
     // A scaled menu uses one grid even when rendered in odd-height bands.
@@ -276,8 +283,152 @@ static void check_menu(void)
     fish_ui_render(&ui, &tank, W, H, 0, H, time + 1, time, -1, "0.2.0", full);
 }
 
+static void check_readers(void)
+{
+    FishReaders tools = {0};
+    FishUI ui = fish_ui_init(FISH_EN);
+    Tank tank;
+    fish_demo(&tank);
+    tools.snapshot = tank;
+    fish_encode(&tank, tools.raw);
+    ui.readers = &tools;
+    ui.config_ready = true;
+    const FishScreen order[] = {FISH_SERIAL, FISH_FLASH, FISH_DEVICE, FISH_SETTINGS, FISH_COLLECTION, FISH_DECOR, FISH_FISHING};
+    fish_ui_key(&ui, &tank, FISH_HOLD, 1);
+    for (int i = 0; i < 7; ++i) {
+        fish_ui_key(&ui, &tank, FISH_OK, 1);
+        assert(ui.screen == order[i]);
+        if (i == 4) fish_ui_key(&ui, &tank, FISH_HOLD, 1); // Collection backs out to the aquarium.
+        fish_ui_key(&ui, &tank, FISH_HOLD, 1);
+        assert(ui.screen == FISH_HOME);
+        fish_ui_key(&ui, &tank, FISH_RIGHT, 1);
+    }
+    fish_ui_log(&ui, true, "WIFI ADD home|sensitive");
+    fish_ui_log(&ui, false, "WIFI SAVED 1 1234 5678");
+    fish_ui_log(&ui, true, "RADIO_LINK LEFT 50 000000000001 secret");
+    assert(!strcmp(tools.log[0], "< WIFI HIDDEN"));
+    assert(!strcmp(tools.log[1], "> WIFI HIDDEN"));
+    assert(!strcmp(tools.log[2], "< RADIO LINK HIDDE"));
+    for (int i = 0; i < 80; ++i) fish_ui_log(&ui, true, "GET");
+    assert(tools.count == FISH_LOG_ROWS);
+    fish_ui_key(&ui, &tank, FISH_OK, 2);
+    assert(ui.screen == FISH_SERIAL && ui.cursor == FISH_LOG_ROWS - 1);
+    fish_ui_key(&ui, &tank, FISH_OK, 2);
+    int paused = tools.head;
+    fish_ui_log(&ui, false, "test");
+    assert(tools.head == paused);
+    fish_ui_key(&ui, &tank, FISH_OK, 2);
+    fish_ui_log(&ui, false, "test");
+    assert(tools.head != paused);
+    for (int view = 0; view < 5; ++view) {
+        ui.screen = view == 0 ? FISH_SERIAL : view < 3 ? FISH_FLASH : view == 3 ? FISH_SETTINGS : FISH_DEVICE;
+        ui.cursor = 0;
+        ui.alternate = view == 2;
+        for (int n = 0; n < 3; ++n) {
+            if (n == 1) fish_ui_key(&ui, &tank, FISH_RIGHT, 3);
+            if (n == 2) for (int i = 0; i < 80; ++i) fish_ui_key(&ui, &tank, FISH_RIGHT, 3);
+            for (int panel = 0; panel < 3; ++panel) {
+                FishPanel f = fish_panel(panel);
+                fish_ui_render(&ui, &tank, f.width, f.height, 0, f.height, 4, 4, 100, "0.7.0-dev", full);
+                for (int y = 0; y < f.height; y += 17)
+                    fish_ui_render(&ui, &tank, f.width, f.height, y, f.height - y < 17 ? f.height - y : 17,
+                                   4, 4, 100, "0.7.0-dev", stripes + y * f.width);
+                assert(!memcmp(full, stripes, f.width * f.height * sizeof(*full)));
+            }
+        }
+        if (view >= 3) assert(fish_ui_key(&ui, &tank, FISH_OK, 4) == FISH_UI_NAVIGATION);
+    }
+    assert(ui.language == FISH_EN);
+    ui.screen = FISH_FLASH;
+    ui.cursor = 2;
+    fish_ui_key(&ui, &tank, FISH_OK, 4);
+    assert(ui.alternate && ui.cursor == 0);
+    assert(!memcmp(&tools.snapshot, &tank, sizeof(tank)));
+}
+
+static void check_fishing(void)
+{
+    Tank tank = {0}, loaded;
+    FishUI ui = fish_ui_init(FISH_EN);
+    ui.fishing.rng = 1;
+    Fishing *f = &ui.fishing;
+    char data[FISH_SNAPSHOT_CAP];
+    fish_encode(&tank, data);
+    assert(fish_decode(data, &loaded) && !memcmp(&tank, &loaded, sizeof(tank)));
+    fish_ui_key(&ui, &tank, FISH_HOLD, 0);
+    fish_ui_key(&ui, &tank, FISH_OK, 1);
+    assert(ui.screen == FISH_FISHING && f->phase == CAST_AIM);
+    fish_ui_key(&ui, &tank, FISH_LEFT, 1);
+    assert(f->x < 0.5);
+    fish_ui_key(&ui, &tank, FISH_RIGHT, 1);
+    fish_ui_key(&ui, &tank, FISH_OK, 1);
+    assert(f->phase == CAST_WAIT && f->decor < 0);
+    fish_ui_render(&ui, &tank, 240, 240, 0, 240, 2, 0, 100, "", full);
+    fish_ui_render(&ui, &tank, 240, 240, 0, 240, 2.2, 0, 100, "", stripes);
+    assert(memcmp(full, stripes, 240 * 60 * sizeof(*full)));
+    fish_ui_key(&ui, &tank, FISH_OK, 2);
+    assert(f->phase == CAST_RETRACT);
+    fish_ui_tick(&ui, 3);
+    assert(f->phase == CAST_AIM);
+    fish_ui_key(&ui, &tank, FISH_OK, 3);
+    fish_ui_tick(&ui, 11);
+    assert(f->phase == CAST_MISSED);
+    double now = 12;
+    int seen = 0;
+    for (int attempt = 0; attempt < 100 && seen != 3; ++attempt) {
+        if (f->phase != CAST_AIM) fish_ui_key(&ui, &tank, FISH_OK, now);
+        fish_ui_key(&ui, &tank, FISH_OK, now);
+        now = f->bite + 0.2;
+        fish_ui_key(&ui, &tank, FISH_OK, now);
+        assert(f->phase == CAST_REEL);
+        FishUI hooked = ui;
+        fish_ui_key(&ui, &tank, FISH_HOLD, now);
+        assert(f->phase == CAST_RELEASED);
+        ui = hooked;
+        if (f->decor < 0) {
+            for (int i = 0; i < 5; ++i) fish_ui_key(&ui, &tank, FISH_LEFT, now);
+            assert(f->phase == CAST_BROKEN);
+            ui = hooked;
+        }
+        Tank before = tank;
+        while (f->phase == CAST_REEL) {
+            now += 0.06;
+            fish_ui_tick(&ui, now);
+            if (f->phase == CAST_REEL && f->decor < 0 && (f->x < 0.4 || f->x > 0.6))
+                fish_ui_key(&ui, &tank, f->x < 0.4 ? FISH_RIGHT : FISH_LEFT, now);
+        }
+        assert(f->phase == CAST_LANDED && !memcmp(&tank, &before, sizeof(tank)));
+        for (int p = 0; p < 3; ++p) {
+            FishPanel panel = fish_panel(p);
+            int w = panel.width, h = panel.height;
+            fish_ui_render(&ui, &tank, w, h, 0, h, now, 0, 100, "", full);
+            for (int y = 0; y < h; y += 9)
+                fish_ui_render(&ui, &tank, w, h, y, h-y < 9 ? h-y : 9, now, 0, 100, "", stripes + y*w);
+            assert(!memcmp(full, stripes, w*h*sizeof(*full)));
+        }
+        FishUI card = ui;
+        fish_ui_key(&ui, &tank, FISH_RIGHT, now);
+        assert(fish_ui_key(&ui, &tank, FISH_OK, now) == FISH_UI_NAVIGATION);
+        assert(f->phase == CAST_RELEASED && !memcmp(&tank, &before, sizeof(tank)));
+        ui = card;
+        int kind = f->decor;
+        assert(fish_ui_key(&ui, &tank, FISH_OK, now) == FISH_UI_SAVE_TANK);
+        if (kind < 0) { assert(tank.count == before.count + 1); seen |= 1; }
+        else { assert(tank.owned[kind] == before.owned[kind] + 1); seen |= 2; }
+        assert(f->phase == CAST_AIM);
+    }
+    assert(seen == 3);
+    assert(decor_set_total(&tank, DECOR_CRYSTAL, 99));
+    assert(!decor_set_total(&tank, DECOR_CRYSTAL, 100));
+    tank.slots[0] = DECOR_CRYSTAL + 1;
+    fish_encode(&tank, data);
+    assert(strstr(data, ":d3") && fish_decode(data, &loaded));
+    assert(!memcmp(&tank, &loaded, sizeof(tank)));
+}
+
 int main(void)
 {
+    check_fishing();
     Tank tank, loaded;
     char snapshot[FISH_SNAPSHOT_CAP], copied[FISH_SNAPSHOT_CAP];
     fish_demo(&tank);
@@ -307,7 +458,32 @@ int main(void)
     assert(strncmp(copied, "FISH1:d2", 8) == 0);
     assert(fish_decode(copied, &loaded) && decor_placed(&loaded, DECOR_TALL_KELP) == 1);
 
-    // Check that the outline moves while its attachment point stays fixed.
+    // Tiles must preserve transparent water, their ink palettes, and odd DMA band boundaries.
+    for (int kind = 0; kind < DECOR_KINDS; ++kind) {
+        enum { W = 20, H = 16 };
+        memset(full, 0, W * H * sizeof(*full));
+        memset(stripes, 0, W * H * sizeof(*stripes));
+        decor_draw(kind, W, 0, H, 2, H - 1, 16, H, 1, full);
+        for (int y = 0; y < H; y += 3)
+            decor_draw(kind, W, y, y + 3 <= H ? 3 : H - y, 2, H - 1, 16, H, 1, stripes + W * y);
+        assert(!memcmp(full, stripes, W * H * sizeof(*full)));
+        uint16_t colors[4] = {0};
+        int count = 0, filled = 0;
+        for (int i = 0; i < W * H; ++i) {
+            if (!full[i]) continue;
+            assert(i % W >= 2 && i % W < 18);
+            ++filled;
+            int k = 0;
+            while (k < count && colors[k] != full[i]) ++k;
+            if (k == count) {
+                assert(count < 4);
+                colors[count++] = full[i];
+            }
+        }
+        assert(count == (kind == DECOR_TALL_KELP ? 3 : 4) && filled >= 40 && filled < 256);
+    }
+
+    // Check that the kelp moves while its attachment point stays fixed.
     enum { DW = 26, DH = 64 };
     uint16_t still[DW * DH] = {0}, moving[DW * DH] = {0}, bands[DW * DH] = {0};
     decor_draw(DECOR_TALL_KELP, DW, 0, DH, 2, DH - 1, 23, DH, 0, still);
@@ -347,10 +523,10 @@ int main(void)
     g[2] = 52;
     g[3] = 24;
     g[4] = 0;
-    g[1] = 2;  // The anglerfish has an unmarked body center.
+    g[1] = 2;  // The solid body hides the water behind the anglerfish.
     g[5] = 0;
     fish_thumbnail(&lone, 80, 48, full);
-    assert(full[24 * 80 + 40] == 0);
+    assert(full[24 * 80 + 40] != 0);
     for (int species = 0; species < fish_design_count(2); ++species) {
         g[1] = species;
         for (int variant = 0; variant < FISH_VARIANT_COUNT; ++variant) {
@@ -383,7 +559,7 @@ int main(void)
     // The last finish animates even at a fixed origin while the empty tank still has sand and bubbles.
     g[4] = FISH_COLORWAY_COUNT - 1;
     g[5] = 0;
-    check_hue_finishes(lone);
+    check_finishes(lone);
     fish_encode(&lone, copied);
     assert(fish_decode(copied, &loaded));
     fish_thumbnail_frame(&lone, 80, 56, 1, full);
@@ -463,5 +639,6 @@ int main(void)
     check_passage();
     check_portal();
     check_menu();
+    check_readers();
     printf("%d distinct fish designs, palette, genome, swim animation, and menu checks passed\n", distinct);
 }

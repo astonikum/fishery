@@ -4,13 +4,32 @@ A digital fish collection for ESP32 and ST7789 SPI displays. The Fishery macOS a
 
 ## Run the Mac app
 
-Open [.build/Fishery.app](.build/Fishery.app) or build it with `./scripts/app.sh`. You need macOS 14 or later and Xcode. Use **+** to add a virtual or physical aquarium. The first virtual aquarium starts with six fish.
+Open [.build/Fishery.app](.build/Fishery.app) or build it with `./scripts/app.sh`. You need macOS 14 or later and Xcode. Use **+** to add a virtual or physical aquarium. New aquariums start empty. Firmware updates preserve existing collections.
 
 The aquarium has a sand bed, bubbles rising from the bottom, and smaller bubbles released by the fish.
 
-Tap **OK** in the aquarium to open **Collection**, then use **Left** and **Right** to browse the fish in a loop. Tap **OK** again to open the selected fish's actions. Use **Left** and **Right** to highlight **Delete** or **Favorite**, then tap **OK** to apply it. Remove a fish from favorites before deleting it. Hold **OK** to go back from the actions to the carousel, then to the aquarium. Hold **OK** in the aquarium to open the main menu with **Collection**, **Settings**, **Device**, and **Decor**. The device's **Settings** menu switches between English and Russian. Press **OK** to save the language. **Device** shows the firmware version, flash storage, and the device UUID.
+Tap **OK** in the aquarium to open **Collection**, then use **Left** and **Right** to browse the fish in a loop. Tap **OK** again to open the selected fish's actions. Use **Left** and **Right** to highlight **Delete** or **Favorite**, then tap **OK** to apply it. Remove a fish from favorites before deleting it. Hold **OK** to go back from the actions to the carousel, then to the aquarium. Hold **OK** in the aquarium to open the main menu.
 
-Open **Decor** from the main menu to browse nine animated, outline decorations with their available counts. Choose a decoration with **OK**, then use **Left** and **Right** to select one of 11 positions on the sand. Tap **OK** to place, replace, or remove the selected decoration. Hold **OK** to go back without applying the preview. New aquariums start with three copies of each decoration. Existing snapshots retain their decoration counts and start with three tall kelp plants.
+- **Standard** opens with Fishing, Collection, Decor, Settings and Firmware.
+- **Dev** opens with Serial Reader, Flash Reader, Firmware, Settings, Collection, Decor and Fishing. The two readers are available on both physical and virtual Dev devices.
+
+In a vertical list, **Left** goes up and **Right** goes down. Hold **OK** to return. Every scrollable firmware view must show a scrollbar on the right for vertical scrolling or along the bottom for horizontal scrolling. Use the shared `scrollbar` helper in `Sources/FishCore/aquarium.c`. Hide the track when everything fits.
+
+**Settings** starts with English and Russian. Press **OK** to save the selected language. The remaining rows show the saved panel, offsets, SPI, GPIO, button modes, battery configuration and saved network count. These rows are read-only. Pending changes are marked until reboot.
+
+**Firmware** lists the update action, edition, platform, SDK, build date and time, active screen, UART speed, running partition, NVS usage and UUID. **OK** triggers updates only on the first row.
+
+**Serial Reader** keeps 64 wrapped rows of Fishery UART commands and responses in RAM. Each row starts with `<` for received data or `>` for sent data. **OK** pauses capture or resumes at the newest entry. Key controls and host network notifications are omitted. Wi-Fi credentials and pairing keys are masked. The reader monitors the application protocol after boot.
+
+**Flash Reader** reads the Fishery snapshot from NVS on entry. Scroll through storage usage, fish previews and decoration counts. **OK** switches between this view and the FISH1 text used in the Mac editor. Reopen to refresh. The reader never writes the snapshot or displays the radio journal.
+
+**Fishing** starts on a pier. Move the target with **Left** and **Right**, then press **OK** to cast. Distance changes between casts. Watch for bubbles, then press **OK** when the float dips. An early press reels in an empty line. Tap against the pull to stay away from both edges while the reel turns automatically. Hold **OK** to release. Decorations come in without a fight.
+
+The catch card shows the encounter probability per cast, including the species and colorway for fish. Weight is a visual estimate from the dimensions. Choose **Keep** or **Release** with the arrows and confirm with **OK**. Only Keep writes to flash. A full inventory cannot overwrite an existing catch.
+
+Fish account for 80% of casts. The anglerfish accounts for 0.32% of all casts. Across all species, Gold occurs on 0.128%, RGB Hue Cycle on 0.08% and RGB Gradient on 0.04%. Rarer combinations pull harder and take longer to reel in. Decorations account for the remaining 20%, including crystal at 0.1% of all casts.
+
+Open **Decor** from the main menu to browse twelve animated pixel art decorations with their available counts. Choose a decoration with **OK**, then use **Left** and **Right** to select one of 11 positions on the sand. Tap **OK** to place, replace, or remove the selected decoration. Hold **OK** to go back without applying the preview. Each kind can have up to 99 copies including placed items.
 
 In the Mac preview, the on-screen buttons work like the device buttons. The arrow keys move the selection, Return selects, and Escape acts like holding OK.
 
@@ -55,11 +74,11 @@ Virtual aquariums in Fishery and QEMU display 100% by default. Physical battery 
 
 ## Move fish between aquariums
 
-For two QEMU profiles, press **Play** on both and move the native SDL windows side by side. Keep the edges within 24 points and at least 24 points of vertical overlap. The portal opens automatically along the shared height. Firmware advertising `CAP PORTAL_RANGE` receives the top and bottom positions in thousandths of each screen height, so sliding one window vertically adjusts both edges without reconnecting. Choose a fish and **Transport** to move it. Separating, minimizing or closing a window unlinks the pair. Two fresh aquariums may already contain the same fish. The recipient rejects duplicates.
+For two QEMU profiles, press **Play** on both and move the native SDL windows side by side. Keep the edges within 24 points and at least 24 points of vertical overlap. The portal opens automatically along the shared height. Firmware advertising `CAP PORTAL_RANGE` receives the top and bottom positions in thousandths of each screen height, so sliding one window vertically adjusts both edges without reconnecting. With current firmware on both devices, a fish approaching the shared edge crosses automatically when both aquariums are open and the receiving device has room. The two sides agree on a height within the overlap before departure. Use **Transport** to send a specific fish manually. Separating, minimizing or closing a window unlinks the pair. Existing collections are preserved. A fish already present on both sides turns back, as does a fish that cannot fit through the opening. Only one fish can occupy a seam at a time.
 
 The Mac app receives window positions from the QEMU title bar extension. It sends `RADIO_LINK` and `RADIO_UNLINK` over serial and forwards the virtual radio packets between paired guests as `AIR TX` and `AIR RX`. Each profile has a stable simulated peer address. Firmware handles the transfer and saves both collections. You can follow the exchange in **USB & Flash**.
 
-For a physical ESP32 pair, connect both USB serial ports in Fishery. Use **Open aquarium preview** in each physical device's sidebar context menu to open both aquarium windows. Bring the windows side by side to open the portal. Fishery uses USB to exchange interface addresses, configure a short-lived encrypted ESP-NOW peer, and open or close the portal. Once linked, select **Transport** on either ESP32 to send the chosen fish. The serial console can also trigger a departure with `SEND 1`.
+For a physical ESP32 pair, connect both USB serial ports in Fishery. Use **Open aquarium preview** in each physical device's sidebar context menu to open both aquarium windows. Bring the windows side by side to open the portal. Fishery uses USB to exchange interface addresses, configure a short-lived encrypted ESP-NOW peer, and open or close the portal. The same automatic crossing works over ESP-NOW. Select **Transport** on either ESP32 to send a specific fish. The serial console can also trigger a departure with `SEND 1`.
 
 The fish record and its confirmation travel directly between the boards on Wi-Fi channel 1, without an access point. The source sends the record as the fish approaches the shared edge, so both displays can draw their halves of the crossing at the same time. The receiving board saves the fish before acknowledging it. After confirmation, the source finishes drawing the tail from a temporary copy in RAM. The source keeps its copy until it receives that acknowledgment, and retries the same transfer if the portal is reopened with the same board. OTA checks and radio portals take turns using the Wi-Fi interface.
 
@@ -71,7 +90,7 @@ Select a device and open **Firmware**. Choose a local `.bin` or paste a public G
 
 Choose **Application** and enter its hexadecimal address from the firmware's partition table, or choose **Full flash image** to write from address zero. On a physical ESP32, select the USB port. The app writes with esptool without erasing the entire chip. A full image can overwrite data in its address range.
 
-A virtual ESP32 stores its own 4 MiB QEMU flash alongside the built-in aquarium's data. Install a full flash BIN to supply your own bootloader and partition table. For a first install of a standalone application, prepare the bootloader and partition template with `scripts/build-firmware.sh qemu` and use address `0x120000`. Writing an application does not change the active OTA slot. Use **Play** in the sidebar to open the native QEMU SDL window. Closing the window stops QEMU. The Mac build script packages a private copy of Espressif QEMU with three title bar buttons when it finds an SDL2 build (set `QEMU_ESP32` before building). Fishery sends button presses, settings and collection commands over UART. The terminal in **USB & Flash** also accepts `KEY LEFT`, `KEY OK`, `KEY RIGHT`, and `KEY HOLD`. Third-party firmware needs to target classic ESP32 and may depend on hardware QEMU does not emulate. The standard Fishery GitHub release BINs target physical displays. Choose `fishery-virtual-<display>-full.bin` from GitHub Releases for a fresh virtual flash. Installing a full image replaces all existing data, including the UUID. For an existing Fishery QEMU profile, `fishery-virtual-<display>.bin` replaces only the app at `0x120000` and keeps the collection. **USB & Flash** reads and writes the running QEMU guest over its serial connection.
+A virtual ESP32 stores its own 4 MiB QEMU flash. Select **Standard** or **Dev** in the Firmware tab, then choose a local build or download the matching application BIN. New and existing Fishery aquariums use the same application at `0x120000` for the first OTA slot. For a new profile the app supplies the bootloader, partition table and initial OTA data. Build a QEMU profile before running `scripts/app.sh` to bundle these files. Installing an application leaves NVS and the active slot selection intact. Use **Play** in the sidebar to open the native QEMU SDL window. Closing the window stops QEMU. The Mac build script packages a private copy of Espressif QEMU with three title bar buttons when it finds an SDL2 build (set `QEMU_ESP32` before building). Fishery sends button presses, settings and collection commands over UART. The terminal in **USB & Flash** also accepts `KEY LEFT`, `KEY OK`, `KEY RIGHT`, and `KEY HOLD`. Third-party firmware needs to target classic ESP32 and may depend on hardware QEMU does not emulate. The standard Fishery GitHub release BINs target physical displays. Virtual BINs are named `fishery-virtual-<display>.bin` and `fishery-virtual-<display>-dev.bin`. Older full images can still be imported manually. They replace the entire device, including the UUID. **USB & Flash** reads and writes the running QEMU guest over its serial connection.
 
 ## Board settings in flash
 
@@ -97,15 +116,15 @@ ADC mode reads through the configured ADC1 pin using the board's existing divide
 
 Use `WIFI ADD <SSID>|<password>` to add or replace an entry, `WIFI LIST` to see the order, `WIFI DEL <number>` to remove one, and `WIFI CLEAR` to empty the list. An empty password is allowed for open networks. The `WIFI LIST` output omits passwords. `WIFI READ` deliberately reads the saved credentials over the local serial connection for the editor and encodes the fields in hex. The raw serial response includes these encoded credentials. Firmware validates a complete settings write against the snapshot read by the app so a stale save cannot overwrite a newer configuration. The firmware connects in list order and tries the next entry after a disconnect or connection timeout. During an ESP-NOW portal the station disconnects and reconnects when the portal closes. QEMU stores the list without connecting to Wi-Fi.
 
-## Device information and Wi-Fi updates
+## Firmware information and Wi-Fi updates
 
-The **Device** screen shows the running firmware version, used and available storage, and the full device UUID. A built-in virtual aquarium shows saved snapshot bytes and the remaining room in the snapshot format. Its **Check GitHub** action checks for a release from the Mac. A physical board shows the statistics from its Fishery NVS partition. The UUID is generated from ESP32 hardware randomness on first boot and is read-only. Normal firmware updates preserve it. Erasing the Fishery partition or the entire chip removes it.
+The **Firmware** screen shows the running firmware version, used and available storage, and the full device UUID. A built-in virtual aquarium shows saved snapshot bytes and the remaining room in the snapshot format. Its **Check GitHub** action checks for a release from the Mac. A physical board shows the statistics from its Fishery NVS partition. The UUID is generated from ESP32 hardware randomness on first boot and is read-only. Normal firmware updates preserve it. Erasing the Fishery partition or the entire chip removes it.
 
-To save Wi-Fi credentials, connect over USB and send `WIFI ADD <SSID>|<password>` in the serial console. Use an empty password for an open network. The Mac app masks credentials in its log. The ESP32 stores them in its local NVS. On **Device**, press **OK** to check for a newer GitHub release. When the screen shows **Install update**, press **OK** again to install it. The device verifies HTTPS, writes the inactive slot, and restarts. Rollback remains available until the new firmware finishes startup.
+To save Wi-Fi credentials, connect over USB and send `WIFI ADD <SSID>|<password>` in the serial console. Use an empty password for an open network. The Mac app masks credentials in its log. The ESP32 stores them in its local NVS. On the first row of **Firmware**, press **OK** to check for a newer GitHub release. When the screen shows **Install update**, press **OK** again to install it. The device verifies HTTPS, writes the inactive slot, and restarts. Rollback remains available until the new firmware finishes startup.
 
 A board running the original partition table needs one normal USB flash with the new bootloader, partition table, and application. The Fishery NVS partition still starts at `0x110000`. Use the usual flash command without erasing the chip.
 
-The updater selects the latest release asset by display profile (`fishery-240.bin`, `fishery-135.bin`, or `fishery-172.bin`). The saved battery settings stay in place when installing the matching standard asset. Publish each asset from the matching ESP-IDF build and set its version in `CMakeLists.txt` before building.
+The updater selects the latest matching physical image by display and edition, such as `fishery-240.bin` or `fishery-240-dev.bin`. It only accepts a newer version from the same edition. The saved battery settings stay in place when installing the matching standard asset. Publish each asset from the matching ESP-IDF build and set its version in `CMakeLists.txt` before building.
 
 ## Build and flash the firmware
 
@@ -114,7 +133,11 @@ Fishery uses ESP-IDF 5.5.3. After [installing ESP-IDF](https://docs.espressif.co
 ```sh
 . /path/to/esp-idf/export.sh
 ./scripts/build-firmware.sh 240
-# Other panels: ./scripts/build-firmware.sh 135 or 172
+./scripts/build-firmware.sh 240-dev
+./scripts/build-firmware.sh qemu-dev
+# Also supported: 135, 172, qemu, qemu-135 and qemu-172, each with optional -dev.
+# Build all 12 application BINs under .build/firmware-bin
+./scripts/package-firmware.sh
 ```
 
 In Fishery, select the matching **Upload profile** from the device's sidebar context menu and the USB-UART port in **USB & Flash**. Then choose **Use local Fishery build** and **Upload** in **Firmware**. Fishery uses `esptool` from the build environment. You can also flash from a terminal.
@@ -126,16 +149,18 @@ idf.py -B .build/firmware-240 -D SDKCONFIG="$PWD/.build/firmware-240/sdkconfig" 
 
 For a board that already has Fishery installed, click **Connect**, then **Read**. You can view and edit its collection in the snapshot editor. Before writing, the app checks that the original snapshot still matches the board's collection so changes from another session are preserved.
 
-The collection lives in a dedicated NVS partition named `fishery` at address `0x110000`. A regular firmware flash writes the bootloader, partition table, and application while preserving this partition. Erasing the entire chip deletes the collection. The firmware creates a sample collection when it first boots with an empty partition. It stores the snapshot as a single blob and returns `OK SAVED` after `nvs_commit`. If reading fails, the firmware reports the error and preserves the partition contents.
+The collection lives in a dedicated NVS partition named `fishery` at address `0x110000`. A regular firmware flash writes the bootloader, partition table, and application while preserving this partition. Erasing the entire chip deletes the collection. The firmware creates an empty collection when it first boots with an empty partition. It stores the snapshot as a single blob and returns `OK SAVED` after `nvs_commit`. If reading fails, the firmware reports the error and preserves the partition contents.
 
 ### Snapshot format and commands
 
 A snapshot starts with `FISH1` followed by zero to 32 records of 25 characters each, with no separators. Each record contains 24 lowercase hexadecimal characters and a favorite flag of `0` or `1`. The 12-byte fish code stores the version, design, length, body depth, two appearance fields, a two-byte name index, and a four-byte swim path seed. Multibyte fields are big-endian. Both versions use the same table of 1,000 names. See [names.inc](Sources/FishCore/names.inc).
 
 - For v1 fish, the appearance fields set the body and tail colors. Saved v1 fish keep their original appearance.
-- For v2 fish, the fields select one of eight palettes for the species and one of 32 variations in fin shape, tail shape, and markings. There are 16 silhouettes, drawn as colored outlines with markings and transparent interiors. The palette picker also offers hand-picked Gold, Platinum, Ruby, Sapphire, and Amethyst gradients, plus RGB Hue Cycle and RGB Gradient. Hue Cycle applies one shifting HSV hue across the whole fish. Gradient runs through the same color wheel from tail to head. Both animate continuously. Special finishes give off brief, occasional sparks and are selected manually. The outlines and palettes are in [designs.inc](Sources/FishCore/designs.inc). In the editor, use **+** to add a random fish or a six-species sampler. The dice button regenerates a selected fish's design while keeping its name, favorite status, and swim path.
+- For v2 fish, the fields select one of eight palettes for the species and one of 32 variations in fin shape, tail shape, and markings. The 16 silhouettes use solid pixel art with animated fins, patterned scales, pale bellies and a glint in each eye. The palette picker also offers hand-picked Gold, Platinum, Ruby, Sapphire, and Amethyst finishes, plus RGB Hue Cycle and RGB Gradient. Metals catch a moving stepped reflection and gems have angular facets. Hue Cycle switches the whole sprite between eight five-tone palettes. RGB Gradient moves those palettes in diagonal bands along the body. Both retain the silhouette, markings and fin rays. Special finishes give off brief, occasional sparks and can be caught or selected manually. The silhouettes and palettes are in [designs.inc](Sources/FishCore/designs.inc). In the editor, use **+** to add a random fish or a six-species sampler. The dice button regenerates a selected fish's design while keeping its name, favorite status, and swim path.
 
 The stylized design details draw on [NOAA's Atlantic cod reference](https://www.fisheries.noaa.gov/species/atlantic-cod) and [MBARI's deep-sea anglerfish reference](https://www.mbari.org/animal/deep-sea-anglerfish/).
+
+The optional inventory suffix uses `:d3` for extended counts or the new items, followed by twelve two-digit decimal totals and eleven two-digit hexadecimal slot keys. The reader also supports `:d1`, `:d2` and the original implicit starter inventory. A new empty device explicitly saves zero counts.
 
 USB-UART runs at 115200 baud with 8N1 framing. End each command with a newline.
 
@@ -165,6 +190,8 @@ The launcher reuses `.build/aquarium-qemu.flash` across runs. It updates the app
 ```sh
 ./scripts/check-core.sh
 QEMU_ESP32=/path/to/qemu-system-xtensa python3 ./scripts/check_qemu.py
+QEMU_ESP32=/path/to/qemu-system-xtensa python3 ./scripts/check_qemu.py 240 --dev
+QEMU_ESP32=/path/to/qemu-system-xtensa python3 ./scripts/check_portal.py
 ```
 
 The QEMU test creates a temporary flash image, verifies menu navigation and favorite protection, checks that invalid and stale writes are rejected, and boots from the same image to confirm that the collection and language persisted. It saves a test frame to `.build/aquarium-qemu.ppm`.

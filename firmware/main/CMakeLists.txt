@@ -4,6 +4,7 @@ idf_component_register(SRCS "main.c" "update.c" "radio.c" "settings.c" "../../So
              esp_wifi esp_event esp_netif esp_https_ota app_update mbedtls)
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    $<$<BOOL:${FISH_DEV}>:FISH_DEV>
     $<$<BOOL:${FISH_QEMU}>:FISH_QEMU>
     $<$<BOOL:${FISH_PANEL}>:FISH_PANEL=${FISH_PANEL}>)
 
