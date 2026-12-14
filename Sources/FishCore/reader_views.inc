@@ -85,19 +85,20 @@ static void flash_card(MenuSurface s, const FishUI *ui, int height, double now)
             centered(s, center, mid + 7, line, 1, MUTED);
         }
     } else {
-        int top = 23, bottom = height - 23;
+        int top = 25, bottom = height - 25;
+        rect(s,0,top,s.width-5,bottom-top,PANEL);
         if (i < tank->count) {
             const Fish *fish = &tank->items[i];
-            centered(s, center, 14, fish_name(fish), 1, fish->favorite ? SAND : WHITE);
+            centered(s, center, 15, fish_name(fish), 1, fish->favorite ? SAND : WHITE);
             int start = max_int(s.top, top), end = min_int(s.bottom, bottom);
-            if (end > start) fish_draw_sprite(fish, s.width, start, end - start, center, mid - 6,
+            if (end > start) fish_draw_sprite(fish, s.width, start, end - start, center, (top+bottom)/2,
                 min_int(105, (bottom - top) * 100 / 56), now, s.pixels + (start - s.top) * s.width);
             snprintf(line, sizeof(line), "%d/%d  %uX%u", i + 1, tank->count, fish->genome[2], fish->genome[3]);
         } else {
             int kind = i - tank->count, size = min_int(36, bottom - top);
             snprintf(line, sizeof(line), "%s %d", word(ui, "DECOR", "ДЕКОР"), kind + 1);
-            centered(s, center, 14, line, 1, WHITE);
-            decor_draw(kind, s.width, s.top, s.bottom - s.top, center - size / 2, mid - 6 + size / 2, size, size, now, s.pixels);
+            centered(s, center, 15, line, 1, WHITE);
+            decor_draw(kind, s.width, s.top, s.bottom - s.top, center - size / 2, (top+bottom+size)/2, size, size, now, s.pixels);
             snprintf(line, sizeof(line), "%s %d/%d", word(ui, "PLACED", "НА ДНЕ"), decor_placed(tank, kind), tank->owned[kind]);
         }
         centered(s, center, height - 21, line, 1, MUTED);
@@ -114,10 +115,10 @@ static void reader(MenuSurface s, const FishUI *ui, int height, const char *vers
         flash_card(s, ui, height, now);
         return;
     }
-    int step = height >= 300 ? 21 : height >= 180 ? 16 : 11;
+    int step = height >= 300 ? 18 : height >= 180 ? 15 : 12;
     int rows = (height - 14 - (serial || flash ? 11 : 0)) / step;
     int first = max_int(0, min_int(ui->cursor - rows / 2, count - rows));
-    if (!count) centered(s, s.width / 2, height / 2, serial ? "UART -" : "NVS ERROR", 1, MUTED);
+    if (!count) centered(s, s.width / 2, height / 2, serial ? word(ui,"NO DATA","НЕТ ДАННЫХ") : "NVS ERROR", 1, MUTED);
     for (int i = first; i < min_int(count, first + rows); ++i) {
         int y = 14 + (i - first) * step;
         if (y >= s.bottom || y + step <= s.top) continue;
@@ -132,19 +133,25 @@ static void reader(MenuSurface s, const FishUI *ui, int height, const char *vers
             snprintf(line, sizeof(line), "%.*s", RAW_COLS, ui->readers->raw + i * RAW_COLS);
         } else if (ui->screen == FISH_SETTINGS) {
             settings_line(ui, i, line);
-            if (i == 2 || i == 3) color = SAND;
+            if (i == 2) color = SAND;
+            else if (i == 3) color = ui->pending_restart ? SAND : SAGE;
             else if (i > 3) color = MUTED;
         } else {
             firmware_line(ui, i, version, line);
             if (i == 0 || i == 13) color = SAND;
         }
-        if (!serial && !flash && (i & 1))
-            rect(s, 1, y, s.width - 7, step, STRIPE);
-        if (ui->cursor == i) {
-            rect(s, 1, y, s.width - 7, step, FOCUS);
-            rect(s, 1, y, 2, step, SAGE);
-        }
-        text_at(s, 5, y + (step - 7) / 2, line, 1, color);
+        bool selected = ui->cursor == i;
+        if (selected) list_focus(s, y, step);
+        int baseline = y + (step - 7) / 2;
+        bool value = (ui->screen == FISH_DEVICE && i > 0 && i < 13 && i != 2) ||
+                     (ui->screen == FISH_SETTINGS && i > 3 && (i < 6 || i > 9) && i != 11 && i != 12);
+        char *space = value ? strchr(line, ' ') : NULL;
+        if (space && ui->screen == FISH_DEVICE && (i == 11 || i == 12)) space = strchr(space+1,' ');
+        if (space) {
+            *space++ = 0;
+            text_at(s, 5, baseline, line, 1, selected ? WHITE : MUTED);
+            text_at(s, s.width-8-text_width(space,1), baseline, space, 1, WHITE);
+        } else text_at(s, 5, baseline, line, 1, selected && color == MUTED ? WHITE : color);
     }
     if (serial || flash) centered(s, s.width / 2, height - 9, flash ? word(ui, "OK / VIEW", "OK / ВИД") :
         ui->alternate ? word(ui, "OK / RESUME", "OK / ПРОДОЛЖИТЬ") : word(ui, "OK / PAUSE", "OK / ПАУЗА"), 1, MUTED);

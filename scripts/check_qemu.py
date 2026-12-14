@@ -83,7 +83,7 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                         assert f"FISH={index} " in state, state
 
                 device = request("DEVICE", "DEVICE ")
-                version = "0.7.0-dev" if dev else "0.7.0"
+                version = "0.8.0-dev" if dev else "0.8.0"
                 match = re.fullmatch("DEVICE FW=" + re.escape(version) + r" UUID=([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) USED=(\d+) FREE=(\d+)", device)
                 assert match, device
                 uuid, used, free = match.groups()
@@ -98,6 +98,7 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
 
                 if previous is not None:
                     assert snapshot == previous
+                    assert request("GUIDE", "GUIDE ").startswith("GUIDE 6/24 ")
                     assert uuid == previous_uuid
                     screen("AQUARIUM", "RU", charge=73)
                     config = request("CONFIG", "CONFIG ")
@@ -138,6 +139,27 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                 assert request("GET", "FISH1") == snapshot
                 fixture = "FISH1" + "".join(f"02{i:02x}2814000000{i:02x}{i + 11:08x}0" for i in range(6))
                 assert request(f"PUT {snapshot} {fixture}", "OK ") == "OK SAVED"
+                assert request("CLOCK 1799971200 0", "OK CLOCK") == "OK CLOCK"
+                assert request("GUIDE", "GUIDE ") == "GUIDE 6/24 BEST=0 NIGHT=1"
+                assert request("CLOCK 1800014400 0", "OK CLOCK") == "OK CLOCK"
+                assert request("GUIDE", "GUIDE ") == "GUIDE 6/24 BEST=0 NIGHT=0"
+                keys("HOLD", "LEFT")
+                if dev:
+                    keys("LEFT")
+                keys("OK")
+                screen("BOOK")
+                keys("LEFT", "OK", "RIGHT", "HOLD", "RIGHT")
+                if dev:
+                    keys("RIGHT")
+                keys("HOLD", "OK", "OK", "RIGHT", "RIGHT", "OK")
+                screen("BREED")
+                keys("RIGHT", "OK")
+                screen("COLLECTION", index=6)
+                family = request("GET", "FISH1")
+                assert family.startswith(fixture) and len(family) == len(fixture) + 25
+                assert int(family[-15:-13], 16) & 128
+                assert request(f"PUT {family} {fixture}", "OK ") == "OK SAVED"
+                keys("HOLD")
                 snapshot = fixture
                 screen("AQUARIUM")
                 keys("OK", "LEFT")
@@ -165,7 +187,7 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                     keys("OK", "HOLD")
                     assert request("GET", "FISH1") == remaining
                 else:
-                    keys("RIGHT")
+                    keys("RIGHT", "RIGHT")
                 keys("RIGHT", "RIGHT", "OK")
                 screen("SETTINGS")
                 keys("RIGHT", "OK")
@@ -221,9 +243,9 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
 
                 keys("HOLD")
                 if dev:
-                    keys("RIGHT", "RIGHT", "RIGHT", "OK")
+                    keys("RIGHT", "RIGHT", "RIGHT", "RIGHT", "OK")
                 else:
-                    keys("LEFT", "LEFT", "OK")
+                    keys("LEFT", "LEFT", "LEFT", "OK")
                 screen("DECOR", "RU")
                 keys("OK", "RIGHT", "HOLD")
                 screen("DECOR", "RU")

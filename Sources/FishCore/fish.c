@@ -36,7 +36,7 @@ static uint32_t mix(uint32_t x)
 typedef struct { int8_t x, y; } DesignPoint;
 typedef struct { uint8_t count; DesignPoint points[12]; } Path;
 typedef enum { TAIL_NONE, TAIL_SQUARE, TAIL_FORK, TAIL_PADDLE, TAIL_FAN, TAIL_SICKLE, TAIL_VEIL } Tail;
-typedef enum { MARK_SPECKLE, MARK_STRIPE, MARK_BAND, MARK_PHOTOPHORE, MARK_SCALE, MARK_LINE, MARK_PATCH, MARK_RIB } Mark;
+typedef enum { MARK_SPECKLE, MARK_STRIPE, MARK_BAND, MARK_PHOTOPHORE, MARK_SCALE, MARK_LINE, MARK_PATCH, MARK_RIB, MARK_RING, MARK_DIAMOND, MARK_WAVE, MARK_CHECK } Mark;
 typedef enum { DETAIL_NONE, DETAIL_COD, DETAIL_EYE_SPOT, DETAIL_LURE, DETAIL_SPINES, DETAIL_FINLETS,
                DETAIL_WHISKER, DETAIL_PUFFER, DETAIL_CURL } Detail;
 typedef struct { uint16_t outline, shade, mark; } Ink;
@@ -52,6 +52,7 @@ typedef struct {
 } FishDesign;
 
 #include "designs.inc"
+_Static_assert(sizeof(designs)/sizeof(*designs) == FISH_SPECIES, "Update the field guide");
 
 static const char *const classic_names[] = {"Classic", "Diamond", "Arrow"};
 
@@ -135,6 +136,13 @@ void fish_generate(Fish *fish, uint32_t seed)
     fish_generate_design(fish, seed, mix(seed) % (unsigned)fish_design_count(2));
 }
 
+// Account portraits keep the original mapping when the catalog expands.
+void fish_avatar(Fish *fish, uint32_t seed)
+{
+    fish_generate_design(fish, seed, mix(seed) % 16);
+    fish->genome[5] &= 31;
+}
+
 void fish_demo(Tank *tank)
 {
     const uint8_t sample[] = {0, 1, 2, 4, 5, 6};
@@ -158,6 +166,16 @@ static const uint8_t decor_keys[DECOR_KINDS + 1] = {
     0x00, 0x0f, 0x1f, 0x38, 0x71, 0xf4, 0xcd, 0x3a, 0x4a, 0xbf, 0xc3, 0x9d, 0x58
 };
 
+bool fish_valid(const Fish *fish)
+{
+    const uint8_t *g = fish->genome;
+    if (g[1] >= fish_design_count(g[0]) || g[2] < 18 || g[2] > 64 ||
+            g[3] < 6 || g[3] > 28 || name_index(g) >= 1000) return false;
+    if (g[0] == 1 && (g[4] >= 12 || g[5] >= 12)) return false;
+    if (g[0] == 2 && (g[4] >= FISH_COLORWAY_COUNT || (g[5] & 127) >= FISH_VARIANT_COUNT)) return false;
+    return fish->favorite <= 1;
+}
+
 bool fish_decode(const char *text, Tank *tank)
 {
     enum { record = 2 * FISH_GENOME + 1 };
@@ -177,10 +195,7 @@ bool fish_decode(const char *text, Tank *tank)
         }
         if (*read != '0' && *read != '1') return false;
         fish->favorite = *read++ - '0';
-        if (g[1] >= fish_design_count(g[0]) || g[2] < 18 || g[2] > 64 ||
-            g[3] < 6 || g[3] > 28 || name_index(g) >= 1000) return false;
-        if (g[0] == 1 && (g[4] >= 12 || g[5] >= 12)) return false;
-        if (g[0] == 2 && (g[4] >= FISH_COLORWAY_COUNT || g[5] >= FISH_VARIANT_COUNT)) return false;
+        if (!fish_valid(fish)) return false;
         for (int i = 0; i < next.count; ++i)
             if (memcmp(next.items[i].genome, g, FISH_GENOME) == 0) return false;
         ++next.count;
@@ -219,18 +234,24 @@ bool fish_decode(const char *text, Tank *tank)
     return true;
 }
 
+void fish_encode_record(const Fish *fish, char out[2 * FISH_GENOME + 1])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int j = 0; j < FISH_GENOME; ++j) {
+        *out++ = hex[fish->genome[j] >> 4];
+        *out++ = hex[fish->genome[j] & 15];
+    }
+    *out = fish->favorite ? '1' : '0';
+}
+
 void fish_encode(const Tank *tank, char out[FISH_SNAPSHOT_CAP])
 {
-    const char hex[] = "0123456789abcdef";
+    static const char hex[] = "0123456789abcdef";
     memcpy(out, "FISH1", 5);
     out += 5;
     for (int i = 0; i < tank->count; ++i) {
-        const Fish *fish = &tank->items[i];
-        for (int j = 0; j < FISH_GENOME; ++j) {
-            *out++ = hex[fish->genome[j] >> 4];
-            *out++ = hex[fish->genome[j] & 15];
-        }
-        *out++ = fish->favorite ? '1' : '0';
+        fish_encode_record(&tank->items[i],out);
+        out += 2 * FISH_GENOME + 1;
     }
     bool custom = false, tall_kelp = tank->owned[DECOR_TALL_KELP] != 3;
     bool wide = false;
@@ -368,6 +389,13 @@ static bool marking(Mark pattern, int x, int y, int variant)
         case MARK_LINE: return abs(y - (variant % 5 - 2) - x / 12) < 2 && x > -26 && x < 15;
         case MARK_PATCH:
             return (x + 47 + shift + y * y / 25) % (16 + variant % 3) < 5 && (y + 22 + variant) % 14 < 9;
+        case MARK_RING: {
+            int u = (x + 48 + shift) % 12 - 6, v = (y + 36) % 12 - 6;
+            return u*u + v*v >= 7 && u*u + v*v <= 18;
+        }
+        case MARK_DIAMOND: return abs((x + 60 + shift) % 12 - 6) + abs((y + 30) % 10 - 5) <= 4;
+        case MARK_WAVE: return (y + 40 + abs((x + 64 + shift) % 10 - 5)) % 8 < 2;
+        case MARK_CHECK: return ((x + 48 + shift) / 5 + (y + 24) / 4) % 2 == 0;
         case MARK_RIB: return x < 11 && y >= -6 && (y + 24 + x / 3 + variant) % 6 < 2;
     }
     return false;
@@ -388,16 +416,35 @@ static void paint_shape(FishCanvas c, const Point *points, unsigned vertices, In
 {
     if (!vertices) return;
     int top = c.surface.last, bottom = c.surface.first - 1;
+    int x0 = c.surface.width, x1 = -1;
     for (unsigned i = 0; i < vertices; ++i) {
         if (points[i].y < top) top = points[i].y;
         if (points[i].y > bottom) bottom = points[i].y;
+        if (points[i].x < x0) x0 = points[i].x;
+        if (points[i].x > x1) x1 = points[i].x;
     }
+    if (bottom < c.surface.first || top >= c.surface.last || x0 >= c.surface.width || x1 < 0) return;
     if (top < c.surface.first) top = c.surface.first;
     if (bottom >= c.surface.last) bottom = c.surface.last - 1;
+    if (x0 < 0) x0 = 0;
+    if (x1 >= c.surface.width) x1 = c.surface.width - 1;
+
+    // Project once per column. A turn shortens the silhouette but doesn't
+    // change the horizontal mapping between rows of the same polygon.
+    enum { COLUMNS = 128 };
+    struct { int16_t sx, lift; } columns[COLUMNS];
+    bool reuse = x1-x0 < COLUMNS && bottom-top >= 3;
+    if (reuse) {
+        for (int x = x0; x <= x1; ++x) {
+            int sx = (x-c.origin.x) * c.direction * 64 / c.length;
+            columns[x-x0].sx = sx;
+            columns[x-x0].lift = body_lift(c,sx);
+        }
+    }
     for (int y = top; y <= bottom; ++y) {
         int crossings[12], count = 0;
         for (unsigned i = 0; i < vertices; ++i) {
-            Point a = points[i], b = points[(i + 1) % vertices];
+            Point a = points[i], b = points[i + 1 == vertices ? 0 : i + 1];
             if ((a.y > y) == (b.y > y)) continue;
             int x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
             int j = count++;
@@ -412,8 +459,9 @@ static void paint_shape(FishCanvas c, const Point *points, unsigned vertices, In
             int right = crossings[i + 1] >= c.surface.width ? c.surface.width - 1 : crossings[i + 1];
             uint16_t *row = c.surface.pixels + (y - c.surface.first) * c.surface.width;
             for (int x = left; x <= right; ++x) {
-                int sx = (x - c.origin.x) * c.direction * 64 / c.length;
-                int sy = (y - c.origin.y - body_lift(c, sx)) * 32 / c.height;
+                int sx = reuse ? columns[x-x0].sx : (x - c.origin.x) * c.direction * 64 / c.length;
+                int lift = reuse ? columns[x-x0].lift : body_lift(c,sx);
+                int sy = (y - c.origin.y - lift) * 32 / c.height;
                 uint16_t color;
                 if (fin) {
                     color = (sx + sy / 2 + 96) % 7 < 2 ? ink.shade : ink.mark;
@@ -460,14 +508,14 @@ static void paint_fin(FishCanvas c, const Path *path, Ink ink)
 
 static void draw_eye(FishCanvas c, Point eye)
 {
-    int radius = c.height >= 20 ? 2 : 1;
+    int radius = c.height > 48 ? 3 : c.height >= 20 ? 2 : 1;
     for (int y = -radius; y <= radius; ++y) {
-        int span = radius - (abs(y) == radius && radius == 2);
+        int span = abs(y) == radius ? 1 : radius;
         line(c.surface, at(eye, -span, y, 1), at(eye, span, y, 1), 0x0842);
     }
     Point glint = at(eye, -1, -1, c.direction);
     line(c.surface, glint, glint, 0xffff);
-    if (radius == 2) line(c.surface, at(eye, -1, 2, 1), at(eye, 1, 2, 1), 0xffff);
+    if (radius >= 2) line(c.surface, at(eye, -1, radius, 1), at(eye, 1, radius, 1), 0xffff);
 }
 
 static void draw_classic(FishCanvas c, const Fish *fish)
@@ -609,6 +657,58 @@ static void draw_detail(FishCanvas c, const FishDesign *style, Ink ink, int vari
     }
 }
 
+// A soft, five-armed sea star. Each row is sampled in sprite coordinates so
+// the stepped outline, raised plates and finish stay attached through turns.
+static void sea_star(FishCanvas c, Ink ink, int variant, double seconds)
+{
+    static const char art[][26] = {
+        ".............##..........",
+        "............#os#.........",
+        "...........#o+s#.........",
+        "...........#+ss#.........",
+        "..........#o+ss#.........",
+        "..........#+oss#.........",
+        ".........#o++ss#.........",
+        ".####...#++o++ss#...####.",
+        "#o+++###o++++o+++###++os#",
+        "#soo+++o+++ss+++o+++o+s#.",
+        ".#s++oo++so++s+++oo+ss#..",
+        "..##s+++s+o+o+s+++ss##...",
+        "....##s+s++o++s+ss##.....",
+        "......#++so+os+++s#......",
+        "......#+o+sss++o+s#......",
+        ".....#o++++s++++ss#......",
+        ".....#++oss#s+o++ss#.....",
+        "....#+o+ss#.#s++o+s#.....",
+        "....#++ss#...#ss++s#.....",
+        "...#o+ss#......#so+s#....",
+        "...#ss##........#sss#....",
+        "....##...........###.....",
+    };
+    int w = c.length, h = clamp(c.height * 5 / 4, 4, c.height + c.height/2);
+    int top = c.origin.y - h/2, left = c.origin.x - w/2;
+    float phase = (float)seconds * 2 + variant;
+    int sway = (int)(sinf(phase) * 32), flex = (int)(cosf(phase * 1.4f) * 28);
+    for (int x = left < 0 ? 0 : left; x < left+w && x < c.surface.width; ++x) {
+        int u = (2 * (x-left) + 1) * 25 / (2*w);
+        if (c.direction < 0) u = 24-u;
+        int lift = ((u-12)*sway + abs(u-12)*flex) / 144;
+        int y0 = top + lift;
+        for (int y = y0 < c.surface.first ? c.surface.first : y0; y < y0+h && y < c.surface.last; ++y) {
+            int v = (2 * (y-y0) + 1) * 22 / (2*h);
+            char pixel = art[v][u];
+            if (pixel == '.') continue;
+            uint16_t color = ink.outline;
+            if (pixel == '#') color = ink.shade;
+            if (pixel == 's') color = c.surface.paint ? SHADOW :
+                ((ink.outline & 0xf7de) >> 1) + ((ink.shade & 0xf7de) >> 1);
+            if (pixel == 'o') color = c.surface.paint ? GLINT : ink.mark;
+            if (pixel == '+' && (u*3 + v*7 + variant) % 19 == 0) color = ink.mark;
+            c.surface.pixels[(y-c.surface.first)*c.surface.width+x] = ink_at(c.surface,x,y,color);
+        }
+    }
+}
+
 static void draw_fish(FishCanvas c, const Fish *fish, double seconds)
 {
     const uint8_t *g = fish->genome;
@@ -627,7 +727,27 @@ static void draw_fish(FishCanvas c, const Fish *fish, double seconds)
     } else {
         ink = standard_ink(style, g[4]);
     }
-    int shape = g[5] & 3, pattern = g[5] >> 2;
+    int shape = g[5] & 3, pattern = (g[5] & 63) >> 2;
+    Mark mark = pattern < 8 ? style->pattern : (Mark)(MARK_RING + (pattern & 3));
+    if (g[1] == 21) {
+        sea_star(c, ink, g[5], seconds);
+        return;
+    }
+    if (g[1] == 20) {
+        for (int i = -2; i <= 2; ++i) {
+            int wave = (int)(4 * sin(seconds * 3 + i));
+            Point mid = project(c, i * 7 + wave, 9);
+            line(c.surface, project(c, i * 7, 0), mid, ink.mark);
+            line(c.surface, mid, project(c, i * 7 - wave, 19 - abs(i) * 2), ink.outline);
+        }
+        c.height -= (int)((1 + sin(seconds * 3)) * c.height / 9);
+        Point shape_points[12];
+        project_path(c, &style->body, shape_points);
+        paint_shape(c, shape_points, style->body.count, ink, pattern, mark, false);
+        for (int i = -1; i <= 1; ++i)
+            line(c.surface, project(c, i * 8, -8), project(c, i * 8 + 2, -7), ink.mark);
+        return;
+    }
     draw_tail(c, style, ink, shape);
     for (unsigned i = 0; i < 2; ++i) {
         Path fin = style->fins[i];
@@ -644,7 +764,7 @@ static void draw_fish(FishCanvas c, const Fish *fish, double seconds)
     }
     Point body[12];
     project_path(c, &style->body, body);
-    paint_shape(c, body, style->body.count, ink, pattern, style->pattern, false);
+    paint_shape(c, body, style->body.count, ink, pattern, mark, false);
     if (style->detail != DETAIL_CURL && c.height >= 14) {
         int beat = c.pose.fins[0] / 2;
         Path flipper = {4, {{8,0}, {2,1}, {-3,6+beat}, {5,5+beat}}};
@@ -708,15 +828,35 @@ static SwimPose swim_pose(const Fish *fish, uint32_t route, double seconds, floa
     };
 }
 
-void fish_draw_sprite(const Fish *fish, int width, int first_row, int rows, int x, int y,
-                      int scale, double seconds, uint16_t *pixels)
+static void draw_sprite(const Fish *fish, int width, int first_row, int rows, int x, int y,
+                        int length, int height, double seconds, uint16_t *pixels)
 {
     Surface surface = {width, first_row, first_row + rows, pixels, NULL, 0};
     seconds *= swim_rate;
     SwimPose pose = swim_pose(fish, fish_route(fish), seconds, 0);
+    draw_fish((FishCanvas){surface, {x, y}, 1, length, height, pose}, fish, seconds / swim_rate);
+}
+
+void fish_draw_sprite(const Fish *fish, int width, int first_row, int rows, int x, int y,
+                      int scale, double seconds, uint16_t *pixels)
+{
     int length = clamp(fish->genome[2] * scale / 100, 8, 110);
     int height = clamp(fish->genome[3] * scale / 100, 3, 48);
-    draw_fish((FishCanvas){surface, {x, y}, 1, length, height, pose}, fish, seconds / swim_rate);
+    draw_sprite(fish, width, first_row, rows, x, y, length, height, seconds, pixels);
+}
+
+void fish_draw_portrait(const Fish *fish, int width, int first_row, int rows, int y,
+                        int box_height, double seconds, uint16_t *pixels)
+{
+    // One scale for both axes, including the full fin span and animated lift.
+    int w = fish->genome[2], h = fish->genome[3];
+    if (!w || !h) return;
+    int length = width * 56 / 100;
+    int height = (box_height - 2 * SWIM_LIFT - 8) * 16 / FIN_LIMIT;
+    if (height <= 0) return;
+    if (length * h > height * w) length = height * w / h;
+    else height = length * h / w;
+    draw_sprite(fish, width, first_row, rows, width / 2, y, length, height, seconds, pixels);
 }
 
 typedef struct { int x, y, width, height; } SwimArea;
@@ -729,6 +869,16 @@ double fish_passage_clearance(const Fish *fish) { return swim_margin_x(fish) / F
 
 static void swim_areas(const Tank *tank, SwimArea water, SwimArea areas[FISH_MAX], const FishArrival *routes)
 {
+    if (routes) {
+        for (int i = 0; i < tank->count; ++i) {
+            areas[i] = water;
+            if (routes[i].width > 0) {
+                areas[i].x = routes[i].left;
+                areas[i].width = routes[i].width;
+            }
+        }
+        return;
+    }
     int total_height = 0, total_width = 0;
     for (int i = 0; i < tank->count; ++i) {
         total_height += 2 * swim_margin_y(&tank->items[i]) + 1;
@@ -742,12 +892,7 @@ static void swim_areas(const Tank *tank, SwimArea water, SwimArea areas[FISH_MAX
     int offset = 0;
     for (int i = 0; i < tank->count; ++i) {
         areas[i] = water;
-        if (routes) {
-            if (routes[i].width > 0) {
-                areas[i].x = routes[i].left;
-                areas[i].width = routes[i].width;
-            }
-        } else if (across) {
+        if (across) {
             int share = remaining / (tank->count - i);
             remaining -= share;
             areas[i].x = offset;
@@ -870,6 +1015,7 @@ static float approach_weight(const Swimmer *a, const Swimmer *b)
 {
     enum { LOOK_AHEAD = 38 };
     int gap = abs(a->origin.x - b->origin.x) - a->margin_x - b->margin_x;
+    if (gap >= LOOK_AHEAD) return 0;
     float t = (float)clamp(LOOK_AHEAD - gap, 0, LOOK_AHEAD) / LOOK_AHEAD;
     return t * t * (3 - 2 * t) * a->presence * b->presence;
 }
@@ -899,6 +1045,7 @@ static void space_swimmers(const Tank *tank, Swimmer swimmers[FISH_MAX], int hei
                 Swimmer *a = &swimmers[i], *b = &swimmers[j];
                 if (!a->visible || !b->visible) continue;
                 float weight = approach_weight(a, b);
+                if (weight <= 0) continue;
                 bool aAbove = a->home <= b->home;
                 if (aAbove) yield_space(a, b, height, weight);
                 else yield_space(b, a, height, weight);
@@ -964,10 +1111,16 @@ double fish_passage_wait(const Tank *tank, int index, int width, int height, int
     if (index < 0 || index >= tank->count) return -1;
     int bed = fish_sand_height(height);
     SwimArea water = {0, 0, width, height - bed}, areas[FISH_MAX];
-    swim_areas(tank, water, areas, arrivals);
     const Fish *fish = &tank->items[index];
     const FishArrival *arrival = arrivals ? &arrivals[index] : NULL;
-    SwimArea area = arrival && arrival->side ? water : areas[index];
+    SwimArea area = water;
+    if (!arrival) {
+        swim_areas(tank, water, areas, NULL);
+        area = areas[index];
+    } else if (!arrival->side && arrival->width > 0) {
+        area.x = arrival->left;
+        area.width = arrival->width;
+    }
     if ((side < 0 && area.x != 0) || (side > 0 && area.x + area.width != width)) return -1;
     int margin = swim_margin_x(fish);
     int span = area.width - 1 - 2 * margin;
@@ -977,6 +1130,7 @@ double fish_passage_wait(const Tank *tank, int index, int width, int height, int
     double turn = side > 0 ? (direction > 0 ? span : 3 * span) : 2 * span;
     double wait = (margin + turn - travel) / FISH_SWIM_SPEED;
     if (y && wait <= fish_passage_clearance(fish) + 2.75) {
+        if (arrivals) swim_areas(tank,water,areas,arrivals);
         Surface surface = {.width = width, .height = height};
         Swimmer swimmers[FISH_MAX] = {0};
         layout_swimmers(tank, swimmers, areas, surface, bed, seconds, NULL, 0, arrivals);
@@ -1026,51 +1180,143 @@ static void sand_and_bubbles(Surface s, int height, int bed, double seconds)
             if (age < 0) continue;
             uint32_t shape = mix(seed + i);
             int radius = 1 + shape % (s.width < 160 ? 3 : 5);
+            int y = floor_y - 1 - (int)(age * (14 + (shape >> 8) % 10));
+            if (y < radius || y+radius < s.first || y-radius >= s.last) continue;
             int x = 7 + (int)(seed % (s.width - 14)) + (i - 1) * 4
                 + (int)(3 * sin(age * 1.4 + i));
-            int y = floor_y - 1 - (int)(age * (14 + (shape >> 8) % 10));
-            if (y >= radius) bubble(s, x, y, radius, 0x42eb);
+            bubble(s, x, y, radius, 0x42eb);
         }
     }
 }
 
-static void render_swim(const Tank *tank, int width, int height, int first_row, int rows,
-                        double seconds, uint16_t *pixels, bool ambient, const FishPassage *passages, int count,
-                        const FishArrival *arrivals)
+// Sparse stepped shafts and caustics leave open water black.
+static void sunlight(Surface s, int floor_y, double seconds)
 {
-    memset(pixels, 0, (size_t)width * rows * sizeof(*pixels));
-    Surface surface = {width, first_row, first_row + rows, pixels, NULL, height};
-    int bed = ambient ? fish_sand_height(height) : 0;
-    bool solo = count == 1 && passages[0].solo;
-    if (ambient && !solo) {
-        sand_and_bubbles(surface, height, bed, seconds);
-        for (int i = 0; i < DECOR_SLOTS; ++i) {
-            int kind = tank->slots[i] - 1;
-            if (kind < 0) continue;
-            int x, w, h;
-            decor_bounds(kind, i, width, height, &x, &w, &h);
-            decor_draw(kind, width, first_row, rows, x, height - bed, w, h, seconds, pixels);
+    int tick = (int)(seconds * 5);
+    int drift = (int)(6 * sin(seconds * .45));
+    for (int y = s.first; y < s.last && y < floor_y; ++y) {
+        uint16_t *row = s.pixels + (y-s.first)*s.width;
+        for (int i=0; i<5; ++i) {
+            int start = (i < 3 ? s.width/3 : 4*s.width/5) + (i%3)*9 + drift - y/3;
+            int reach = floor_y * (3 + (i*3)%5) / 9;
+            if (y >= reach) continue;
+            for (int j=0; j<3+i%3+y/20; ++j) {
+                int x = start + j;
+                if (x>=0 && x<s.width && ((x+y+tick/3)&3 || y<reach/2))
+                    row[x] = y < reach/3 ? 0x10e4 : y < 2*reach/3 ? 0x0883 : 0x0041;
+            }
+        }
+        if (y > floor_y - 20 || y < 16) {
+            for (int i=0; i<s.width/14; ++i) {
+                int offset = (i*7+tick/2)%16;
+                if ((y < 16 ? y : floor_y-y) != 2 + abs(8-offset)) continue;
+                int x = (i*37 + tick + (y<16 ? 0 : 17)) % s.width;
+                for (int j=0; j<3+i%6 && x+j<s.width; ++j)
+                    row[x+j] = j == 2 ? 0x638d : 0x21c7;
+            }
         }
     }
+}
+
+// A frame owns no pixel pointers. The LCD task streams it in any band size.
+typedef struct {
+    Point origin, bubbles[2];
+    SwimPose pose;
+    int direction, length, height;
+    bool asleep;
+    uint8_t bubble_count;
+} PreparedFish;
+
+struct FishFrame {
+    PreparedFish fish[FISH_MAX];
+    double time;
+    const Tank *tank;
+    int width, height, next_row;
+};
+
+FishFrame *fish_frame_create(void)
+{
+    return calloc(1,sizeof(FishFrame));
+}
+
+static void paint_fish(Surface surface, const PreparedFish *f, const Fish *fish, double seconds)
+{
+    if (!f->length) return;
+    int extent = f->height * FIN_LIMIT / 32 + SWIM_LIFT + 1;
+    if (f->origin.y + extent >= surface.first && f->origin.y - extent - 10 < surface.last) {
+        if (f->asleep) {
+            int x = f->origin.x, y = f->origin.y - f->height/2 - 7 - (int)(seconds*2)%4;
+            line(surface,(Point){x,y},(Point){x+3,y},0x9db2);
+            line(surface,(Point){x+3,y},(Point){x,y+3},0x9db2);
+            line(surface,(Point){x,y+3},(Point){x+3,y+3},0x9db2);
+        }
+        FishCanvas canvas = {surface, f->origin, f->direction, f->length, f->height, f->pose};
+        draw_fish(canvas, fish, seconds);
+    }
+    if (f->bubble_count) bubble(surface,f->bubbles[0].x,f->bubbles[0].y,2,0x6455);
+    if (f->bubble_count == 2) bubble(surface,f->bubbles[1].x,f->bubbles[1].y,1,0x8d79);
+}
+
+static void prepare_school(const Tank *tank, Surface surface, double seconds, bool ambient,
+                           const FishPassage *passages, int count, const FishArrival *arrivals,
+                           const FishClock *clock, FishFrame *frame)
+{
+    int width = surface.width, height = surface.height;
+    int bed = ambient ? fish_sand_height(height) : 0;
+    bool solo = count == 1 && passages[0].solo;
     SwimArea water = {0, 0, width, height - bed};
     SwimArea areas[FISH_MAX];
     swim_areas(tank, water, areas, arrivals);
     Swimmer swimmers[FISH_MAX] = {0};
     layout_swimmers(tank, swimmers, areas, surface, bed, seconds, passages, count, arrivals);
+    if (clock && !solo) {
+        int berths = width / 70;
+        if (berths < 1) berths = 1;
+        int sleepers = 0;
+        bool moved = false;
+        for (int i = 0; i < tank->count; ++i) {
+            Swimmer *sw = &swimmers[i];
+            const Fish *fish = &tank->items[i];
+            if (!sw->visible || sw->crossing) continue;
+            bool star = fish->genome[0] == 2 && fish->genome[1] == 21;
+            if (star) {
+                int span = width - 2*sw->margin_x;
+                sw->origin.x = sw->margin_x + (int)((span-1)*(.5 + .48*sin(seconds*.045 + sw->route%91)));
+                sw->home = water.height - sw->margin_y;
+            } else if (fish_sleeping(fish,*clock)) {
+                int col = sleepers % berths, row = sleepers / berths;
+                ++sleepers;
+                sw->origin.x = clamp((2*col+1)*width/(2*berths),sw->margin_x,width-1-sw->margin_x);
+                sw->home = clamp(water.height - 34 - 46*row,sw->margin_y,water.height-1-sw->margin_y);
+                sw->direction = sw->route&1 ? 1 : -1;
+            } else continue;
+            sw->origin.y = sw->home;
+            sw->y = sw->home;
+            sw->priority = .9f;
+            moved = true;
+        }
+        if (moved) space_swimmers(tank,swimmers,water.height);
+    }
     for (int i = 0; i < tank->count; ++i) {
         Swimmer fish_position = swimmers[i];
-        if (!fish_position.visible) continue;
+        if (!fish_position.visible) {
+            if (frame) frame->fish[i].length = 0;
+            continue;
+        }
         const Fish *fish = &tank->items[i];
         uint32_t route = fish_position.route;
-        FishCanvas canvas = {surface, {fish_position.origin.x, (int)roundf(fish_position.y)},
-                             fish_position.direction, fish_position.length, fish->genome[3], {0}};
-        int extent_y = canvas.height * FIN_LIMIT / 32 + SWIM_LIFT + 1;
-        if (canvas.origin.y + extent_y >= first_row && canvas.origin.y - extent_y < surface.last) {
+        bool asleep = clock && !solo && !fish_position.crossing && fish_sleeping(fish,*clock);
+        int scale = clock ? fish_growth(fish,clock->hour) : 100;
+        PreparedFish f = {
+            .origin = {fish_position.origin.x,(int)roundf(fish_position.y)},
+            .direction = fish_position.direction, .length = fish_position.length * scale / 100,
+            .height = fish->genome[3] * scale / 100, .asleep = asleep
+        };
+        if (!asleep) {
             float glide = (float)fmod(seconds * swim_rate * 1.45 + (route % 997) * 0.035, cycle);
-            canvas.pose = swim_pose(fish, route, seconds * swim_rate, cosf(glide));
-            draw_fish(canvas, fish, seconds);
+            f.pose = swim_pose(fish, route, seconds * swim_rate, cosf(glide));
         }
-        if (ambient && !fish_position.crossing) {
+        if (ambient && !asleep && !fish_position.crossing && !(fish->genome[0]==2 && fish->genome[1]==21)) {
             double interval = 3.2 + ((route >> 20) % 35) / 10.0;
             double age = fmod(seconds + (route % 97) / 16.0, interval);
             if (age < 1.85 && seconds >= age) {
@@ -1079,18 +1325,64 @@ static void render_swim(const Tank *tank, int width, int height, int first_row, 
                 FishCanvas source = swim_location(surface, fish, route, area, seconds - age, NULL, arrival);
                 int y = source.origin.y + (int)round((fish_position.y - fish_position.origin.y) * (1 - age / 1.85));
                 int x = source.origin.x + source.direction * (source.length / 2 + 1);
-                bubble(surface, x + (int)(2.5 * sin(age * 2.7)), y - (int)(age * 15), 2, 0x6455);
-                if (age > 0.19 && (route & 1))
-                    bubble(surface, x - source.direction * 3, y - (int)((age - 0.19) * 12), 1, 0x8d79);
+                f.bubbles[0] = (Point){x + (int)(2.5 * sin(age * 2.7)), y - (int)(age * 15)};
+                f.bubble_count = 1;
+                if (age > 0.19 && (route & 1)) {
+                    f.bubbles[1] = (Point){x - source.direction * 3, y - (int)((age - 0.19) * 12)};
+                    f.bubble_count = 2;
+                }
+            }
+        }
+        if (frame) frame->fish[i] = f;
+        else paint_fish(surface,&f,fish,seconds);
+    }
+}
+
+static void render_swim(const Tank *tank, int width, int height, int first_row, int rows,
+                        double seconds, uint16_t *pixels, bool ambient, const FishPassage *passages, int count,
+                        const FishArrival *arrivals, const FishClock *clock, FishFrame *frame)
+{
+    memset(pixels, 0, (size_t)width * rows * sizeof(*pixels));
+    Surface surface = {width, first_row, first_row + rows, pixels, NULL, height};
+    int bed = ambient ? fish_sand_height(height) : 0;
+    bool solo = count == 1 && passages[0].solo;
+    if (ambient && !solo) {
+        if (clock && !clock->night) sunlight(surface,height-bed,seconds);
+        sand_and_bubbles(surface, height, bed, seconds);
+        for (int i = 0; i < DECOR_SLOTS; ++i) {
+            int kind = tank->slots[i] - 1;
+            if (kind < 0) continue;
+            int x, w, h;
+            decor_bounds(kind, i, width, height, &x, &w, &h);
+            if (surface.last <= height - bed - h - 34) continue;
+            decor_draw(kind, width, first_row, rows, x, height - bed, w, h, seconds, pixels);
+            if (kind == 3 || kind == 4 || kind == 7 || kind == 6) {
+                double age = fmod(seconds + i * 1.7, 7.0);
+                if (age < 2.4) {
+                    int by = height - bed - h*2/3 - (int)(age*13);
+                    bubble(surface,x+w/2+(int)(sin(age*4)*2),by,2,0x6596);
+                }
             }
         }
     }
+    if (!frame || !first_row || first_row != frame->next_row || frame->time != seconds ||
+        frame->tank != tank || frame->width != width || frame->height != height) {
+        prepare_school(tank,surface,seconds,ambient,passages,count,arrivals,clock,frame);
+        if (!frame) return;
+        frame->time = seconds;
+        frame->tank = tank;
+        frame->width = width;
+        frame->height = height;
+    }
+    frame->next_row = first_row + rows;
+    for (int i=0;i<tank->count;++i) paint_fish(surface,&frame->fish[i],&tank->items[i],seconds);
 }
+
 
 void fish_render(const Tank *tank, int width, int height, int first_row, int rows,
                  double seconds, uint16_t *pixels)
 {
-    render_swim(tank, width, height, first_row, rows, seconds, pixels, false, NULL, 0, NULL);
+    render_swim(tank, width, height, first_row, rows, seconds, pixels, false, NULL, 0, NULL, NULL, NULL);
 }
 
 void fish_render_aquarium(const Tank *tank, int width, int height, int first_row, int rows,
@@ -1114,7 +1406,13 @@ void fish_render_routes(const Tank *tank, int width, int height, int first_row, 
 void fish_render_crossings(const Tank *tank, int width, int height, int first_row, int rows, double seconds,
                            const FishPassage *passages, int count, const FishArrival *arrivals, uint16_t *pixels)
 {
-    render_swim(tank, width, height, first_row, rows, seconds, pixels, true, passages, count, arrivals);
+    render_swim(tank, width, height, first_row, rows, seconds, pixels, true, passages, count, arrivals, NULL, NULL);
+}
+
+void fish_render_world(const Tank *tank, int width, int height, int first_row, int rows, double seconds,
+                       const FishPassage *passages, int count, const FishArrival *arrivals, uint16_t *pixels, FishClock clock, FishFrame *frame)
+{
+    render_swim(tank,width,height,first_row,rows,seconds,pixels,true,passages,count,arrivals,&clock,frame);
 }
 
 static void thumbnail(const Tank *tank, int width, int height, uint16_t *pixels, SwimPose pose, double seconds)

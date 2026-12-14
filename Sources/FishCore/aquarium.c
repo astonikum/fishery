@@ -28,12 +28,12 @@ bool fish_ui_parse_key(const char *text, FishKey *key)
 
 const char *fish_ui_screen_name(FishScreen screen)
 {
-    static const char *const names[] = {"AQUARIUM", "HOME", "COLLECTION", "ACTIONS", "SETTINGS", "DEVICE", "DECOR", "PLACE", "SERIAL", "FLASH", "FISHING"};
+    static const char *const names[] = {"AQUARIUM", "HOME", "COLLECTION", "ACTIONS", "SETTINGS", "DEVICE", "DECOR", "PLACE", "SERIAL", "FLASH", "FISHING", "SOCIAL", "BOOK", "BREED"};
     return names[screen];
 }
 
-static const FishScreen regular_menu[] = {FISH_FISHING, FISH_COLLECTION, FISH_DECOR, FISH_SETTINGS, FISH_DEVICE};
-static const FishScreen dev_menu[] = {FISH_SERIAL, FISH_FLASH, FISH_DEVICE, FISH_SETTINGS, FISH_COLLECTION, FISH_DECOR, FISH_FISHING};
+static const FishScreen regular_menu[] = {FISH_FISHING, FISH_COLLECTION, FISH_DECOR, FISH_SOCIAL, FISH_SETTINGS, FISH_DEVICE, FISH_BOOK};
+static const FishScreen dev_menu[] = {FISH_SERIAL, FISH_FLASH, FISH_DEVICE, FISH_SETTINGS, FISH_SOCIAL, FISH_COLLECTION, FISH_DECOR, FISH_BOOK, FISH_FISHING};
 
 static int menu_size(const FishUI *ui)
 {
@@ -66,11 +66,11 @@ void fish_ui_log(FishUI *ui, bool received, const char *line)
     FishReaders *r = ui->readers;
     if (!r || (ui->screen == FISH_SERIAL && ui->alternate)) return;
     // Do not put credentials, pairing keys or button navigation into history.
-    if (!strncmp(line, "KEY ", 4) || !strncmp(line, "OK KEY ", 7) ||
+    if (!strncmp(line, "LAN ", 4) || !strncmp(line, "AIR ", 4) || !strncmp(line, "KEY ", 4) || !strncmp(line, "OK KEY ", 7) ||
         !strncmp(line, "HOST_NETWORK ", 13) || !strcmp(line, "OK HOST_NETWORK")) return;
     if (!strncmp(line, "WIFI ", 5) && (strchr(line, '|') || !strncmp(line, "WIFI SAVED ", 11)))
         line = "WIFI HIDDEN";
-    if (!strncmp(line, "RADIO_LINK ", 11)) line = "RADIO LINK HIDDEN";
+    if (!strncmp(line, "RADIO_LINK ", 11) || !strncmp(line,"RADIO_MAIN ",11) || !strncmp(line,"RADIO_NEXT ",11)) line = "RADIO LINK HIDDEN";
     bool follow = ui->screen == FISH_SERIAL && ui->cursor >= r->count - 1;
     while (*line) {
         char *row = r->log[r->head];
@@ -112,8 +112,20 @@ static void move(FishUI *ui, int *selection, int count, int direction, double no
 
 #include "fishing.inc"
 
+#include "social.inc"
+#include "life.inc"
+
 FishUIChange fish_ui_key(FishUI *ui, Tank *tank, FishKey key, double now)
 {
+    if (ui->social && ui->social->prompt) {
+        if (key == FISH_LEFT || key == FISH_RIGHT) {
+            ui->social->yes = !ui->social->yes;
+            return FISH_UI_NAVIGATION;
+        }
+        return key == FISH_OK && ui->social->yes ? FISH_UI_ACCEPT : FISH_UI_DECLINE;
+    }
+    for (int i = 0; i < tank->count; ++i) fish_discover(&ui->book, &tank->items[i], false);
+    if (ui->screen == FISH_SOCIAL) return social_key(ui, tank, key, now);
     if (ui->fish >= tank->count) ui->fish = 0;
     if (ui->screen == FISH_FISHING) {
         CastPhase before = ui->fishing.phase;
@@ -127,20 +139,31 @@ FishUIChange fish_ui_key(FishUI *ui, Tank *tank, FishKey key, double now)
     if (key == FISH_HOLD) {
         static const FishScreen back[] = {FISH_HOME, FISH_AQUARIUM, FISH_AQUARIUM,
                                          FISH_COLLECTION, FISH_HOME, FISH_HOME, FISH_HOME, FISH_DECOR, FISH_HOME, FISH_HOME};
-        enter(ui, back[ui->screen], now);
+        enter(ui, ui->screen == FISH_BOOK ? FISH_HOME : ui->screen == FISH_BREED ? FISH_ACTIONS : back[ui->screen], now);
         return FISH_UI_NAVIGATION;
     }
 
     int step = key == FISH_LEFT ? -1 : 1;
     switch (ui->screen) {
-        case FISH_FISHING: break;
+        case FISH_SOCIAL: case FISH_FISHING: break;
+        case FISH_BOOK:
+            if (key == FISH_OK) ui->alternate = !ui->alternate;
+            else move(ui, &ui->cursor, FISH_SPECIES, step, now);
+            break;
+        case FISH_BREED:
+            if (key == FISH_OK) return breed(ui, tank, now);
+            ui->partner = partner_for(tank, ui->fish, ui->partner, step, ui->clock.hour);
+            break;
         case FISH_AQUARIUM:
             if (key == FISH_OK) enter(ui, FISH_COLLECTION, now);
             break;
         case FISH_HOME:
             if (key == FISH_OK) {
                 enter(ui, menu_item(ui, ui->tab), now);
-                if (ui->screen == FISH_FISHING) aim(&ui->fishing, now);
+                if (ui->screen == FISH_FISHING) {
+                    aim(&ui->fishing, now);
+                    ui->fishing.weather = (int)((ui->clock.hour + (uint32_t)(now/300)) % 4);
+                }
             } else move(ui, &ui->tab, menu_size(ui), step, now);
             break;
         case FISH_COLLECTION:
@@ -155,11 +178,18 @@ FishUIChange fish_ui_key(FishUI *ui, Tank *tank, FishKey key, double now)
             if (!tank->count) {
                 enter(ui, FISH_COLLECTION, now);
             } else if (key != FISH_OK) {
-                move(ui, &ui->action, 3, step, now);
+                move(ui, &ui->action, 4, step, now);
                 ui->protected_until = 0;
                 ui->transport_failed_until = 0;
             } else {
                 Fish *fish = &tank->items[ui->fish];
+                if (ui->action == 3) {
+                    ui->partner = partner_for(tank, ui->fish, ui->fish, 1, ui->clock.hour);
+                    if (mature(fish, ui->clock.hour) && ui->partner >= 0 && tank->count < FISH_MAX)
+                        enter(ui, FISH_BREED, now);
+                    else ui->transport_failed_until = now + 2;
+                    break;
+                }
                 if (ui->action == 2) return FISH_UI_TRANSPORT;
                 if (ui->action == 1) {
                     fish->favorite = !fish->favorite;
@@ -320,6 +350,7 @@ static const Glyph glyphs[] = {
     {'<',{0,2,4,8,4,2,0}}, {'>',{0,8,4,2,4,8,0}}, {'!',{4,4,4,4,4,0,4}},
     {'*',{0,21,14,31,14,21,0}}, {':',{0,4,4,0,4,4,0}}, {'_',{0,0,0,0,0,0,31}},
     {'?',{14,17,1,2,4,0,4}}, {' ',{0}},
+    {0x401,{10,0,31,16,30,16,31}}, {0x42a,{24,8,8,14,9,9,14}},
     {0x411,{31,16,16,30,17,17,30}}, {0x413,{31,16,16,16,16,16,16}},
     {0x414,{14,10,10,10,18,31,17}}, {0x416,{21,21,14,4,14,21,21}},
     {0x417,{14,17,1,6,1,17,14}}, {0x418,{17,17,19,21,25,17,17}},
@@ -391,14 +422,15 @@ static const char *word(const FishUI *ui, const char *english, const char *russi
 
 #include "menu_icons.inc"
 
-static void menu_button(MenuSurface s, int width, int height, const char art[][width + 1],
+static void scaled_button(MenuSurface s, int w, int h, const char art[][w + 1], int scale,
                         int cx, int cy, bool selected, bool disabled)
 {
+    int width = w * scale, height = h * scale;
     int left = cx - width / 2, top = cy - height / 2;
     for (int y = max_int(s.top, top); y < min_int(s.bottom, top + height); ++y) {
-        const char *row = art[y - top];
+        const char *row = art[(y - top) / scale];
         for (int x = max_int(0, left); x < min_int(s.width, left + width); ++x) {
-            unsigned char ink = row[x - left];
+            unsigned char ink = row[(x - left) / scale];
             if (ink == '.') continue;
             uint16_t color = menu_ink[ink];
             if (disabled) color = (color & 0xf7de) >> 1;
@@ -412,11 +444,17 @@ static void menu_button(MenuSurface s, int width, int height, const char art[][w
     }
 }
 
+static void menu_button(MenuSurface s, int width, int height, const char art[][width + 1],
+                        int cx, int cy, bool selected, bool disabled)
+{
+    scaled_button(s, width, height, art, 1, cx, cy, selected, disabled);
+}
+
 static int menu_art(FishScreen screen)
 {
     static const int art[] = {[FISH_COLLECTION] = 0, [FISH_SETTINGS] = 1, [FISH_DEVICE] = 2,
-                              [FISH_DECOR] = 3, [FISH_SERIAL] = 4, [FISH_FLASH] = 5, [FISH_FISHING] = 6};
-    return screen >= FISH_HOME && screen <= FISH_FISHING ? art[screen] : 0;
+                              [FISH_DECOR] = 3, [FISH_SERIAL] = 4, [FISH_FLASH] = 5, [FISH_FISHING] = 6, [FISH_SOCIAL] = 7, [FISH_BOOK] = 8};
+    return screen >= FISH_HOME && screen <= FISH_BOOK ? art[screen] : 0;
 }
 
 static double progress(double elapsed, double duration)
@@ -431,46 +469,23 @@ static double progress(double elapsed, double duration)
 static void reef(MenuSurface s, int bottom)
 {
     rect(s, 0, 12, s.width, bottom - 12, PANEL);
-    if (bottom < 60) return;
-    if (bottom >= 180) {
-        // Broken glints on the surface, in two staggered rows.
-        for (int x = 1; x < s.width; x += 16) {
-            int y = 16 + (x / 16 % 2) * 2;
-            rect(s, x, y, 8, 2, BORDER);
-            rect(s, x + 8, 34 - y, 8, 2, BORDER);
-            rect(s, x + 4, y + 6, 4, 1, DETAIL);
-        }
-    }
-    int unit = bottom > 175 ? 2 : 1;
+    if (bottom < 54) return;
+    // Keep the central field clear, even on the narrow panel.
+    int unit = s.width >= 160 ? 2 : 1;
     for (int side = 0; side < 2; ++side) {
         int edge = side ? s.width - 1 : 0, dir = side ? -1 : 1;
-        for (int i = 0; i < 6; ++i) {
-            int x = edge + dir * (4 + ((i * 13 + side * 5) % 17) * unit);
-            int y = 16 + (bottom - 20) * (i * 2 + side) / 13;
-            if (i % 3) rect(s, x, y, unit, unit, DETAIL);
-            else {
-                frame(s, x, y, 3 * unit, 3 * unit, BORDER);
-                rect(s, x, y, unit, unit, DETAIL);
-            }
-        }
-        // Branching coral and a rock shelf at each edge.
         for (int i = 0; i < 3; ++i) {
-            int x = edge + dir * (4 + 8 * i) * unit;
-            int y = bottom - (11 + (i * 7 + side * 9) % 17) * unit;
-            uint16_t color = i == 1 ? 0x39a6 : 0x2985;
-            rect(s, x - unit, y, 3 * unit, bottom - y, color);
-            rect(s, x - unit, y, 3 * unit, unit, i == 1 ? 0x7b6c : DETAIL);
-            for (int j = -1; j <= 1; j += 2) {
-                int yy = y + (6 + j * 2) * unit;
-                rect(s, x + min_int(0, j * 4) * unit, yy, 5 * unit, 2 * unit, color);
-                rect(s, x + (j * 4 - 1) * unit, yy - 3 * unit, 2 * unit, 5 * unit, color);
-            }
+            int x = edge + dir * (5 + (i*7 + side*4)%11) * unit;
+            int y = bottom - (18 + i*8 + side*4) * unit;
+            if (y < 15) break;
+            if (i == 1) frame(s,x,y,3*unit,3*unit,BORDER);
+            else rect(s,x,y,unit,unit,DETAIL);
         }
-        for (int i = 0; i < 7; ++i) {
-            int h = (2 + (5 * i + side) % 6) * unit;
-            int x = side ? s.width - (i + 1) * 5 * unit : i * 5 * unit;
-            rect(s, x, bottom - h, 5 * unit, h, INK);
-            rect(s, x, bottom - h, 5 * unit, unit, BORDER);
+        for (int i = 0; i < 4; ++i) {
+            int x = side ? s.width-(i+1)*5*unit : i*5*unit;
+            int h = (6-i+(i+side)%2*2)*unit;
+            rect(s,x,bottom-h,5*unit,h,INK);
+            rect(s,x,bottom-h,5*unit,unit,BORDER);
         }
     }
 }
@@ -478,21 +493,12 @@ static void reef(MenuSurface s, int bottom)
 static void header(MenuSurface s, const char *title, int size, int scale)
 {
     rect(s, 0, 0, s.width, size, INK);
-    int gap = (s.width - text_width(title, scale)) / 2;
-    for (int side = 0; side < 2; ++side) {
-        int x = side ? s.width - gap + 5 : gap - 8;
-        rect(s, side ? x + 5 : 3, size / 2, gap - 13, 1, BORDER);
-        rect(s, x, size / 2 - 1, 3, 3, DETAIL);
-        rect(s, x + 1, size / 2 - 2, 1, 5, DETAIL);
-    }
     centered(s, s.width / 2, (size - 7 * scale) / 2, title, scale, WHITE);
     rect(s, 0, size - 1, s.width, 1, BORDER);
-    rect(s, gap - 2, size - 1, s.width - 2 * gap + 4, 1, DETAIL);
 }
 
 static void chevron(MenuSurface s, int x, int y, int direction, int size)
 {
-    rect(s, x - 5, y - 7, 11, 15, INK);
     for (int j = -size; j <= size; ++j)
         rect(s, x - 1 + direction * (abs(j) - 1), y + j, 2, 1, SAND);
 }
@@ -503,18 +509,22 @@ static void badge_rect(MenuSurface s, int x, int y, int w, int h, uint16_t color
     rect(s, x * scale, y * scale, w * scale, h * scale, color);
 }
 
+static void wifi_icon(MenuSurface s, int left, int top, int scale, uint16_t color)
+{
+    static const uint16_t wifi[] = {0x07c, 0x183, 0x038, 0x044, 0x010, 0x010};
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 9; ++x)
+            if (wifi[y] & (1 << x)) rect(s,left+x*scale,top+y*scale,scale,scale,color);
+}
+
 static void status_badge(MenuSurface s, int percent, bool online)
 {
+    int digits_width = percent == 100 ? 19 : percent >= 10 ? 15 : 11;
     if (online) {
-        // Nine pixels across, with a one-pixel gap between the arcs.
-        static const uint16_t wifi[] = {0x07c, 0x183, 0x038, 0x044, 0x010, 0x010};
-        int left = percent < 0 ? 0 : 19;
+        int left = percent < 0 ? 0 : digits_width;
         badge_rect(s, left, 0, 13, 9, INK);
-        badge_rect(s, left + 12, 0, 1, 9, BORDER);
         badge_rect(s, left, 8, 13, 1, SAGE);
-        for (int y = 0; y < 6; ++y)
-            for (int x = 0; x < 9; ++x)
-                if (wifi[y] & (1 << x)) badge_rect(s, left + 2 + x, y + 1, 1, 1, WHITE);
+        wifi_icon(s, (left+2)*2, 2, 2, WHITE);
     }
     if (percent < 0) return;
     percent = min_int(percent, 100);
@@ -523,7 +533,7 @@ static void status_badge(MenuSurface s, int percent, bool online)
         {7,4,7,1,7}, {7,4,7,5,7}, {7,1,2,2,2}, {7,5,7,5,7}, {7,5,7,1,7},
         {5,1,2,4,5}, // %
     };
-    enum { width = 19, height = 9 };
+    const int width = digits_width, height = 9;
     uint16_t color = percent <= 20 ? RED : WHITE;
     char label[5];
     snprintf(label, sizeof(label), "%d%%", percent);
@@ -537,6 +547,19 @@ static void status_badge(MenuSurface s, int percent, bool online)
             for (int x = 0; x < 3; ++x)
                 if (rows[y] & (4 >> x)) badge_rect(s, 2 + i * 4 + x, 2 + y, 1, 1, color);
     }
+}
+
+static void list_focus(MenuSurface s, int y, int step)
+{
+    rect(s, 1, y, s.width - 7, step, FOCUS);
+    rect(s, 1, y, 2, step, SAGE);
+}
+
+static void format_mass(char *out, size_t size, const FishUI *ui, int grams)
+{
+    int kg100 = (grams + 5) / 10;
+    snprintf(out, size, "%d%c%02d %s", kg100/100, ui->language == FISH_RU ? ',' : '.',
+             kg100%100, word(ui,"KG","КГ"));
 }
 
 static void scrollbar(MenuSurface s, int height, bool vertical, int first, int count, int visible)
@@ -565,10 +588,10 @@ static void collection(MenuSurface s, const FishUI *ui, const Tank *tank, int he
     }
     int index = min_int(ui->fish, tank->count - 1);
     const Fish *fish = &tank->items[index];
-    int actions_y = height - 20;
-    int action_y = actions_y - 10;
-    int name_y = ui->screen == FISH_ACTIONS ? action_y - 9 * scale : height - 19 * scale;
-    if (height >= 180) name_y -= 12;
+    int actions_y = height - 21;
+    int action_y = actions_y - 11;
+    int name_y = ui->screen == FISH_ACTIONS ? action_y - 11 * scale : height - 22 * scale;
+    if (height >= 180) name_y -= 9;
     reef(s, name_y - 3);
     rect(s, 0, name_y - 3, s.width, 1, BORDER);
     int fish_y = (top + name_y) / 2;
@@ -587,6 +610,11 @@ static void collection(MenuSurface s, const FishUI *ui, const Tank *tank, int he
     }
 
     centered(s, s.width / 2, name_y, fish_name(fish), height >= 180 && text_width(fish_name(fish), 2) <= s.width - 4 ? 2 : scale, WHITE);
+    if (fish_growth(fish,ui->clock.hour) < 100) {
+        char growth[16];
+        snprintf(growth,sizeof(growth),"%d%%",fish_growth(fish,ui->clock.hour));
+        text_at(s,4,top+4,growth,1,SAND);
+    }
     if (fish->favorite)
         menu_button(s, 16, 16, action_art[1], s.width - 11, top + 10, false, false);
 
@@ -602,14 +630,16 @@ static void collection(MenuSurface s, const FishUI *ui, const Tank *tank, int he
         return;
     }
 
-    for (int i = 0; i < 3; ++i) {
-        int cx = s.width / 2 + (i - 1) * 26;
+    for (int i = 0; i < 4; ++i) {
+        int cx = s.width / 2 + (2*i - 3) * min_int(15, s.width/8 - 1);
         menu_button(s, 16, 16, action_art[i], cx, actions_y + 8, i == ui->action,
                     i == 0 && fish->favorite);
     }
     bool protected = ui->protected_until > now || (ui->action == 0 && fish->favorite);
     bool failed = ui->action == 2 && ui->transport_failed_until > now;
-    const char *label = failed ? word(ui, "NO PASSAGE", "НЕТ ПРОХОДА")
+    const char *label = ui->action == 3 ? (ui->transport_failed_until <= now ? word(ui,"BREED","РАЗВЕДЕНИЕ") :
+        tank->count == FISH_MAX ? word(ui,"NO ROOM","НЕТ МЕСТА") : word(ui,"NEED TWO ADULTS","НУЖНЫ ДВЕ ВЗРОСЛЫХ")) :
+        failed ? word(ui, "NO PASSAGE", "НЕТ ПРОХОДА")
         : ui->action == 2 ? word(ui, "TRANSPORT", "ПЕРЕНОС")
         : protected ? word(ui, "UNFAVORITE FIRST", "СНИМИТЕ ИЗБР.")
         : ui->action == 0 ? word(ui, "DELETE", "УДАЛИТЬ")
@@ -622,32 +652,29 @@ static void home(MenuSurface s, const FishUI *ui, int height, int top, int scale
 {
     const char *labels[] = {word(ui, "COLLECTION", "КОЛЛЕКЦИЯ"), word(ui, "SETTINGS", "НАСТРОЙКИ"),
                             word(ui, "FIRMWARE", "ПРОШИВКА"), word(ui, "DECOR", "ДЕКОР"),
-                            "SERIAL", "FLASH", word(ui, "FISHING", "РЫБАЛКА")};
+                            "SERIAL", "FLASH", word(ui, "FISHING", "РЫБАЛКА"), word(ui, "ACCOUNT", "АККАУНТ"), word(ui,"FISH GUIDE","РЫБОПЕДИЯ")};
     int count = menu_size(ui);
     bool compact = height < 98;
     int columns = compact ? 3 : 2;
-    int total_rows = (count + 1) / 2;
-    int rows = compact ? 1 : min_int(total_rows, (height - top - 10) / (height >= 180 ? 48 : 40));
-    int first = compact ? 0 : max_int(0, ui->tab / 2 - rows + 1);
-    int cell_w = min_int(52, s.width / columns);
-    int cell_h = compact ? 36 : height >= 180 ? 48 : 40;
-    int label_scale = !compact && s.width >= 130 && height >= 180 ? 2 : scale;
-    int grid_h = rows * cell_h;
-    int footer = height - 10 * label_scale - (compact ? 3 : 1);
-    reef(s, footer);
-    rect(s, 0, footer, s.width, 1, BORDER);
-    int y = top + (height - top - grid_h - 10 * label_scale) / 2;
+    int total_rows = (count + columns - 1) / columns;
+    int cell_h = height >= 180 ? 44 : 35;
+    int rows = compact ? 1 : min_int(total_rows, max_int(1, (height - top - 2) / cell_h));
+    int first = compact ? 0 : max_int(0, ui->tab / columns - rows + 1);
+    int grid_width = s.width - (!compact && rows < total_rows ? 4 : 0);
+    int cell_w = min_int(52, grid_width / columns);
+    int y = top + (height - top - rows*cell_h) / 2;
+    const char *title = labels[menu_art(menu_item(ui, ui->tab))];
+    header(s, title, top, scale);
     for (int i = 0; i < columns * rows; ++i) {
         int tab = compact ? (ui->tab + i + count - 1) % count : first * columns + i;
         if (tab >= count) break;
-        int cx = (s.width - columns * cell_w) / 2 + (i % columns) * cell_w + cell_w / 2;
-        if (!compact && tab == count - 1 && (count & 1)) cx = s.width / 2;
+        int cx = (grid_width - columns * cell_w) / 2 + (i % columns) * cell_w + cell_w / 2;
+        if (!compact && tab == count - 1 && (count & 1)) cx = grid_width / 2;
         int cy = y + (i / columns) * cell_h + cell_h / 2;
         bool selected = tab == ui->tab;
         if (selected && ui->direction && now - ui->scrolled_at < 0.12) --cy;
         menu_button(s, 40, 30, home_art[menu_art(menu_item(ui, tab))], cx, cy, selected, false);
     }
-    centered(s, s.width / 2, footer + 2 * label_scale, labels[menu_art(menu_item(ui, ui->tab))], label_scale, WHITE);
     if (compact) scrollbar(s, height, false, ui->tab, count, 1);
     else scrollbar(s, height, true, first, total_rows, rows);
 }
@@ -669,15 +696,23 @@ static const char *update_label(const FishUI *ui)
 
 #include "reader_views.inc"
 #include "fishing_view.inc"
+#include "social_view.inc"
+#include "guide_view.inc"
 
 static void render_scene(const FishUI *ui, const Tank *tank, int width, int height, int first_row, int rows,
                     double now, double swim_time, int battery_percent, const char *version,
                     const FishPassage *passages, int count, const FishArrival *arrivals, uint16_t *pixels)
 {
     MenuSurface s = {width, first_row, first_row + rows, pixels};
+    if (ui->social && ui->social->prompt) {
+        rect(s, 0, first_row, width, rows, INK);
+        social_view(s, ui, tank, height, now);
+        return;
+    }
     bool solo = count == 1 && passages[0].solo;
     if (ui->screen == FISH_AQUARIUM || ui->screen == FISH_PLACE || solo) {
-        fish_render_crossings(tank, width, height, first_row, rows, swim_time, passages, count, arrivals, pixels);
+        fish_render_world(tank, width, height, first_row, rows, swim_time, passages, count, arrivals, pixels, ui->clock, ui->frame);
+        if (!solo && ui->screen == FISH_AQUARIUM) guest_view(s,ui,height,swim_time);
         if (!solo && ui->screen == FISH_PLACE) {
             int x, w, h, bottom = height - fish_sand_height(height);
             decor_bounds(ui->decor, ui->slot, width, height, &x, &w, &h);
@@ -691,7 +726,8 @@ static void render_scene(const FishUI *ui, const Tank *tank, int width, int heig
                 decor_draw(ui->decor, width, first_row, rows, x, bottom, w, h, swim_time, pixels);
             uint16_t color = remove || !available ? RED : SAND;
             frame(s, x - 1, bottom - h - 1, w + 2, h + 4, color);
-            header(s, hint, 12, 1);
+            int hint_scale = width >= 220 ? 2 : 1;
+            header(s, hint, 12*hint_scale, hint_scale);
             for (int i = 0; i < DECOR_SLOTS; ++i)
                 rect(s, width / 2 + (i - DECOR_SLOTS / 2) * 6 - 2, height - 4,
                      4, 2, i == ui->slot ? SAND : tank->slots[i] ? WHITE : INK);
@@ -705,14 +741,16 @@ static void render_scene(const FishUI *ui, const Tank *tank, int width, int heig
     switch (ui->screen) {
         case FISH_AQUARIUM:
         case FISH_PLACE: break;
+        case FISH_BOOK: case FISH_BREED: guide_view(s, ui, tank, height, now); return;
+        case FISH_SOCIAL: social_view(s, ui, tank, height, now); return;
         case FISH_FISHING: fishing_view(s, ui, height, now); return;
         case FISH_DECOR: {
             title = word(ui, "DECOR", "ДЕКОР");
             int total = (DECOR_KINDS + 2) / 3;
-            int rows = min_int(total, max_int(1, (height - top) / 32));
+            int rows = min_int(total, max_int(1, (height - top) / 27));
             int first = max_int(0, ui->decor / 3 - rows + 1);
             int cw = (width - (rows < total ? 4 : 0)) / 3, ch = (height - top) / rows;
-            int size = min_int(cw - 10, 48), icon_h = min_int(ch - 8, 64);
+            int size = min_int(cw - 12, 40), icon_h = min_int(ch - 6, 56);
             for (int i = first * 3; i < (first + rows) * 3 && i < DECOR_KINDS; ++i) {
                 int x = i % 3 * cw, y = top + (i / 3 - first) * ch;
                 int icon_w = i == DECOR_TALL_KELP ? min_int(size, 10) : size;
@@ -721,29 +759,21 @@ static void render_scene(const FishUI *ui, const Tank *tank, int width, int heig
                 char amount[12];
                 snprintf(amount, sizeof(amount), "%d", left);
                 bool selected = i == ui->decor;
-                uint16_t rim = selected ? SAND : BORDER;
-                rect(s, x + 2, y + 2, cw - 5, ch - 5, selected ? FOCUS : PANEL);
-                frame(s, x + 1, y + 1, cw - 3, ch - 3, rim);
-                if (selected) frame(s, x + 2, y + 2, cw - 5, ch - 5, SAND);
-                int floor = y + ch - 5 - max_int(0, (ch - icon_h - 12) / 2);
-                rect(s, x + 3, floor, cw - 7, 2, selected ? DETAIL : BORDER);
-                if (ch > 25) {
-                    frame(s, x + 5, y + 7, 3, 3, DETAIL);
-                    rect(s, x + 9, y + 5, 1, 1, DETAIL);
-                }
-                decor_draw(i, width, first_row, s.bottom - s.top, x + (cw - icon_w - 3) / 2,
+                rect(s,x+1,y+1,cw-2,ch-2,selected ? FOCUS : PANEL);
+                if (selected) frame(s,x+1,y+1,cw-2,ch-2,SAND);
+                int floor = y + (ch+h)/2 - 1;
+                decor_draw(i, width, first_row, s.bottom - s.top, x + (cw - icon_w - 6) / 2,
                            floor, icon_w, h, now, pixels);
-                int badge = left < 10 ? 8 : 14;
-                rect(s, x + cw - badge - 4, y + 3, badge, 9, selected ? SAND : INK);
-                text_at(s, x + cw - badge - 2, y + 4, amount, 1, selected ? INK : left ? WHITE : MUTED);
+                int badge = left < 10 ? 9 : 15;
+                rect(s, x + cw - badge - 2, y + 2, badge, 9, selected ? SAND : INK);
+                text_at(s, x + cw - badge, y + 3, amount, 1, selected ? INK : left ? WHITE : MUTED);
             }
             scrollbar(s, height, true, first, total, rows);
             break;
         }
         case FISH_HOME:
-            title = word(ui, "MENU", "МЕНЮ");
-            home(s, ui, height, top, scale, now);
-            break;
+            home(s, ui, height, height >= 180 ? 24 : top, height >= 180 ? 2 : scale, now);
+            return;
         case FISH_COLLECTION:
         case FISH_ACTIONS:
             title = word(ui, "COLLECTION", "КОЛЛЕКЦИЯ");
@@ -776,7 +806,10 @@ void fish_ui_render_crossings(const FishUI *ui, const Tank *tank, int width, int
                             double now, double swim_time, int battery_percent, const char *version,
                             const FishPassage *passages, int count, const FishArrival *arrivals, uint16_t *pixels)
 {
-    if (ui->screen == FISH_AQUARIUM || ui->screen == FISH_PLACE || (count == 1 && passages[0].solo) || width < 220 || height < 128) {
+    bool scene = ui->screen == FISH_AQUARIUM || ui->screen == FISH_PLACE || (count == 1 && passages[0].solo);
+    bool prompt = ui->social && ui->social->prompt;
+    bool catch_card_visible = ui->screen == FISH_FISHING && ui->fishing.phase == CAST_LANDED;
+    if (((scene || catch_card_visible) && !prompt) || width < 220 || height < 128) {
         render_scene(ui, tank, width, height, first_row, rows, now, swim_time, battery_percent, version,
                      passages, count, arrivals, pixels);
         return;

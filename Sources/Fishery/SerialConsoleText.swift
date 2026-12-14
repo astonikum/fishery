@@ -34,10 +34,10 @@ struct SerialConsoleText: NSViewRepresentable {
         if editor.string != text {
             let atBottom = editor.string.isEmpty || scroll.documentVisibleRect.maxY >= editor.bounds.maxY - 20
             let old = editor.string
-            if text.hasPrefix(old) {
+            if text.utf8.starts(with: old.utf8) {
                 let storage = editor.textStorage
                 let end = storage?.length ?? 0
-                let appended = NSAttributedString(string: String(text.dropFirst(old.count)),
+                let appended = NSAttributedString(string: (text as NSString).substring(from: end),
                                                   attributes: [.foregroundColor: NSColor.white,
                                                                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)])
                 storage?.replaceCharacters(in: NSRange(location: end, length: 0), with: appended)

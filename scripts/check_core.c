@@ -1,6 +1,7 @@
 #include "aquarium.h"
 #include <assert.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -236,6 +237,10 @@ static void check_menu(void)
     fish_ui_key(&ui, &tank, FISH_RIGHT, time);
     fish_ui_key(&ui, &tank, FISH_RIGHT, time);
     fish_ui_key(&ui, &tank, FISH_OK, time);
+    assert(ui.screen == FISH_SOCIAL);
+    fish_ui_key(&ui, &tank, FISH_HOLD, time);
+    fish_ui_key(&ui, &tank, FISH_RIGHT, time);
+    fish_ui_key(&ui, &tank, FISH_OK, time);
     assert(ui.screen == FISH_SETTINGS);
     fish_ui_key(&ui, &tank, FISH_RIGHT, time);
     assert(fish_ui_key(&ui, &tank, FISH_OK, time) == FISH_UI_SAVE_LANGUAGE);
@@ -283,6 +288,173 @@ static void check_menu(void)
     fish_ui_render(&ui, &tank, W, H, 0, H, time + 1, time, -1, "0.2.0", full);
 }
 
+static void check_frame_cache(void)
+{
+    FishUI ui = fish_ui_init(FISH_EN);
+    FishFrame *frame = fish_frame_create();
+    assert(frame);
+    Tank tank = {.count=FISH_MAX};
+    for (int i=0;i<tank.count;++i) {
+        fish_generate_design(&tank.items[i], 100+i, i%FISH_SPECIES);
+        tank.items[i].genome[4] = i%FISH_COLORWAY_COUNT;
+    }
+    for (int panel=0;panel<fish_panel_count();++panel) {
+        FishPanel p=fish_panel(panel);
+        for (int i=0;i<6;++i) {
+            double now=7+i/5.0;
+            ui.clock.night = i%2;
+            FishPassage move = {.index=1, .side=1, .center=7.5, .row=.5, .start=6, .start_y=-1};
+            const FishPassage *passage = i%3 ? &move : NULL;
+            ui.frame = NULL;
+            fish_ui_render_passage(&ui,&tank,p.width,p.height,0,p.height,now,now,98,"test",passage,full);
+            ui.frame = frame;
+            int band = i%2 ? 13 : 64;
+            for (int y=0;y<p.height;y+=band) {
+                int rows = p.height-y < band ? p.height-y : band;
+                fish_ui_render_passage(&ui,&tank,p.width,p.height,y,rows,now,now,98,"test",passage,stripes+y*p.width);
+            }
+            assert(!memcmp(full,stripes,p.width*p.height*sizeof(*full)));
+        }
+    }
+    free(frame);
+}
+
+static void check_life(void)
+{
+    Tank tank;
+    fish_demo(&tank);
+    FishUI ui = fish_ui_init(FISH_RU);
+    ui.clock.hour = 488888;
+    ui.screen = FISH_ACTIONS;
+    ui.action = 3;
+    fish_ui_key(&ui,&tank,FISH_OK,2);
+    assert(ui.screen == FISH_BREED && ui.partner == 1);
+    fish_ui_key(&ui,&tank,FISH_RIGHT,3);
+    assert(ui.partner == 2);
+    assert(fish_ui_key(&ui,&tank,FISH_OK,4) == FISH_UI_SAVE_TANK);
+    assert(tank.count == 7 && ui.fish == 6);
+    Fish *child = &tank.items[6];
+    assert(fish_growth(child,ui.clock.hour)==40 && fish_growth(child,ui.clock.hour+24)==70);
+    assert(fish_growth(child,ui.clock.hour+48)==100 && fish_growth(&tank.items[0],ui.clock.hour)==100);
+    assert(child->genome[1]==0 || child->genome[1]==2);
+    assert((child->genome[5]&3)==(tank.items[0].genome[5]&3));
+    char text[FISH_SNAPSHOT_CAP];
+    fish_encode(&tank,text);
+    assert(fish_decode(text,&tank) && fish_growth(child,ui.clock.hour)==40);
+    ui.screen = FISH_FISHING;
+    ui.fishing = (Fishing){.phase=CAST_REEL,.x=.5,.last=1,.since=1,.duration=1,.turn=3,.fish=*child,.decor=-1};
+    fish_ui_tick(&ui,2);
+    assert(ui.fishing.record);
+    ui.cursor = 1;
+    fish_ui_key(&ui,&tank,FISH_OK,3);
+    assert(ui.fishing.phase == CAST_RELEASED && tank.count==7);
+    FishBook copy = {0};
+    fish_book_merge(&copy,&ui.book);
+    assert(copy.grams[child->genome[1]] == fish_mass(child));
+    ui.fishing.rng = 121;
+    unsigned seen = 0;
+    for (int night=0;night<2;++night) {
+        ui.clock.night = night;
+        for (int i=0;i<20000;++i) {
+            ui.fishing.phase=CAST_AIM;
+            fish_ui_key(&ui,&tank,FISH_OK,10+i);
+            Fishing *f = &ui.fishing;
+            assert(f->odds > 0 && f->window > .5);
+            if (f->decor<0) {
+                int k=f->fish.genome[1];
+                assert(k<FISH_SPECIES && (k<FISH_LEGEND || k==FISH_LEGEND+night));
+                seen |= 1u << k;
+            }
+        }
+    }
+    assert(seen==(1u<<FISH_SPECIES)-1);
+    for (int mode=0;mode<10;++mode) {
+        ui.screen=mode<2 ? FISH_AQUARIUM : mode<4 ? FISH_BOOK : mode==4 ? FISH_BREED : FISH_FISHING;
+        ui.clock.night=mode%2;
+        ui.cursor = mode==2 ? 0 : 23;
+        ui.alternate = mode%2;
+        ui.fishing.phase = CAST_AIM;
+        ui.fishing.weather=mode%4;
+        for (int i=0;i<fish_panel_count();++i) {
+            FishPanel p=fish_panel(i);
+            int w=p.width,h=p.height;
+            fish_ui_render(&ui,&tank,w,h,0,h,20,20,100,"test",full);
+            for (int y=0;y<h;y+=13)
+                fish_ui_render(&ui,&tank,w,h,y,h-y<13?h-y:13,20,20,100,"test",stripes+y*w);
+            assert(!memcmp(full,stripes,w*h*sizeof(*full)));
+        }
+    }
+}
+
+static void check_social(void)
+{
+    FishUI ui = fish_ui_init(FISH_RU);
+    FishSocial social = {0};
+    Tank tank;
+    fish_demo(&tank);
+    ui.screen = FISH_SOCIAL;
+    ui.social = &social;
+    assert(fish_ui_key(&ui, &tank, FISH_OK, 1) == FISH_UI_CREATE);
+    fish_ui_key(&ui, &tank, FISH_RIGHT, 1);
+    assert(fish_ui_key(&ui, &tank, FISH_OK, 1) == FISH_UI_JOIN);
+    social.active = true;
+    social.friends = SOCIAL_FRIENDS;
+    for (int i = 0; i <= SOCIAL_FRIENDS; ++i) fish_generate(&social.avatar[i], i + 1);
+    assert(fish_ui_key(&ui, &tank, FISH_OK, 1) == FISH_UI_INVITE);
+    ui.cursor = 0;
+    fish_ui_key(&ui,&tank,FISH_LEFT,1);
+    fish_ui_key(&ui,&tank,FISH_OK,1);
+    assert(ui.editor.active && ui.editor.russian);
+    fish_ui_key(&ui,&tank,FISH_OK,1);
+    for (int i=0;i<3;i++) fish_ui_key(&ui,&tank,FISH_LEFT,1);
+    fish_ui_key(&ui,&tank,FISH_OK,1);
+    assert(!strcmp(ui.editor.text,"Ё"));
+    for (int i=0;i<15;i++) {
+        fish_ui_key(&ui,&tank,FISH_OK,1);
+        fish_ui_key(&ui,&tank,FISH_OK,1);
+    }
+    assert(strlen(ui.editor.text)==NICK_BYTES-1 && fish_nick_valid(ui.editor.text));
+    fish_ui_key(&ui,&tank,FISH_LEFT,1);
+    fish_ui_key(&ui,&tank,FISH_LEFT,1);
+    fish_ui_key(&ui,&tank,FISH_OK,1);
+    assert(strlen(ui.editor.text)==NICK_BYTES-3);
+    fish_ui_key(&ui,&tank,FISH_RIGHT,1);
+    assert(fish_ui_key(&ui,&tank,FISH_OK,1)==FISH_UI_RENAME);
+    fish_ui_key(&ui,&tank,FISH_HOLD,1);
+    assert(!ui.editor.active && !social.nick[0][0]);
+    ui.cursor=1;
+    social.prompt = true;
+    assert(fish_ui_key(&ui, &tank, FISH_OK, 1) == FISH_UI_DECLINE);
+    fish_ui_key(&ui, &tank, FISH_LEFT, 1);
+    assert(fish_ui_key(&ui, &tank, FISH_OK, 1) == FISH_UI_ACCEPT);
+    social.prompt = false;
+    fish_ui_key(&ui, &tank, FISH_RIGHT, 1);
+    fish_ui_key(&ui, &tank, FISH_OK, 1);
+    assert(ui.alternate && ui.social_owner == 1);
+    social.catalogs[0] = (FishCatalog){.owner = 1, .count = 2, .fish = {tank.items[0], tank.items[1]}};
+    fish_ui_key(&ui, &tank, FISH_RIGHT, 1);
+    assert(ui.social_index == 1);
+    social.visitor = social.avatar[1];
+    social.nearby[1] = true;
+    for (int state = 0; state < 6; state++) {
+        ui.editor.active = state == 5;
+        ui.alternate = state == 0;
+        social.prompt = state == 2 || state == 4;
+        social.invite = state == 4;
+        social.waiting = state == 3;
+        for (int p = 0; p < fish_panel_count(); ++p) {
+            FishPanel panel = fish_panel(p);
+            int w = panel.width, h = panel.height;
+            fish_ui_render(&ui, &tank, w, h, 0, h, 2, 2, 100, "test", full);
+            if (social.prompt) ui.screen = FISH_AQUARIUM;
+            for (int y = 0; y < h; y += 7)
+                fish_ui_render(&ui, &tank, w, h, y, h - y < 7 ? h - y : 7, 2, 2, 100, "test", stripes + y*w);
+            ui.screen = FISH_SOCIAL;
+            assert(!memcmp(full, stripes, w*h*sizeof(*full)));
+        }
+    }
+}
+
 static void check_readers(void)
 {
     FishReaders tools = {0};
@@ -293,12 +465,12 @@ static void check_readers(void)
     fish_encode(&tank, tools.raw);
     ui.readers = &tools;
     ui.config_ready = true;
-    const FishScreen order[] = {FISH_SERIAL, FISH_FLASH, FISH_DEVICE, FISH_SETTINGS, FISH_COLLECTION, FISH_DECOR, FISH_FISHING};
+    const FishScreen order[] = {FISH_SERIAL, FISH_FLASH, FISH_DEVICE, FISH_SETTINGS, FISH_SOCIAL, FISH_COLLECTION, FISH_DECOR, FISH_BOOK, FISH_FISHING};
     fish_ui_key(&ui, &tank, FISH_HOLD, 1);
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 9; ++i) {
         fish_ui_key(&ui, &tank, FISH_OK, 1);
         assert(ui.screen == order[i]);
-        if (i == 4) fish_ui_key(&ui, &tank, FISH_HOLD, 1); // Collection backs out to the aquarium.
+        if (i == 5) fish_ui_key(&ui, &tank, FISH_HOLD, 1); // Collection backs out to the aquarium.
         fish_ui_key(&ui, &tank, FISH_HOLD, 1);
         assert(ui.screen == FISH_HOME);
         fish_ui_key(&ui, &tank, FISH_RIGHT, 1);
@@ -329,10 +501,10 @@ static void check_readers(void)
             if (n == 2) for (int i = 0; i < 80; ++i) fish_ui_key(&ui, &tank, FISH_RIGHT, 3);
             for (int panel = 0; panel < 3; ++panel) {
                 FishPanel f = fish_panel(panel);
-                fish_ui_render(&ui, &tank, f.width, f.height, 0, f.height, 4, 4, 100, "0.7.0-dev", full);
+                fish_ui_render(&ui, &tank, f.width, f.height, 0, f.height, 4, 4, 100, "0.8.0-dev", full);
                 for (int y = 0; y < f.height; y += 17)
                     fish_ui_render(&ui, &tank, f.width, f.height, y, f.height - y < 17 ? f.height - y : 17,
-                                   4, 4, 100, "0.7.0-dev", stripes + y * f.width);
+                                   4, 4, 100, "0.8.0-dev", stripes + y * f.width);
                 assert(!memcmp(full, stripes, f.width * f.height * sizeof(*full)));
             }
         }
@@ -344,6 +516,34 @@ static void check_readers(void)
     fish_ui_key(&ui, &tank, FISH_OK, 4);
     assert(ui.alternate && ui.cursor == 0);
     assert(!memcmp(&tools.snapshot, &tank, sizeof(tank)));
+}
+
+static void check_catch_cards(void)
+{
+    static const struct { uint32_t odds; uint16_t color; } cases[] = {
+        {600000,0xbdf7}, {599999,0x674e}, {250000,0x674e}, {249999,0x5d5f},
+        {100000,0x5d5f}, {99999,0xc47f}, {20000,0xc47f}, {19999,0xfe87},
+        {5000,0xfe87}, {4999,0xfaeb}, {40,0xfaeb}
+    };
+    Tank tank = {0};
+    for (int p = 0; p < fish_panel_count(); ++p) {
+        FishPanel panel = fish_panel(p);
+        int w = panel.width, h = panel.height;
+        for (unsigned i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+            FishUI ui = fish_ui_init(i % 2 ? FISH_EN : FISH_RU);
+            ui.screen = FISH_FISHING;
+            ui.fishing = (Fishing){.phase=CAST_LANDED, .decor=-1, .odds=cases[i].odds};
+            fish_generate_design(&ui.fishing.fish, 100+i, 21); // Sea star, long Russian label.
+            fish_ui_render(&ui,&tank,w,h,0,h,1,1,100,"",full);
+            int border = 0;
+            for (int x = 0; x < w; ++x)
+                if (full[(h-98)*w+x] == cases[i].color) ++border;
+            assert(border > 20);
+            for (int y=0; y<h; y+=16)
+                fish_ui_render(&ui,&tank,w,h,y,h-y<16 ? h-y : 16,1,1,100,"",stripes+y*w);
+            assert(!memcmp(full,stripes,w*h*sizeof(*full)));
+        }
+    }
 }
 
 static void check_fishing(void)
@@ -386,7 +586,30 @@ static void check_fishing(void)
         assert(f->phase == CAST_RELEASED);
         ui = hooked;
         if (f->decor < 0) {
-            for (int i = 0; i < 5; ++i) fish_ui_key(&ui, &tank, FISH_LEFT, now);
+            FishKey counter = f->direction > 0 ? FISH_LEFT : FISH_RIGHT;
+            for (int i = 0; i < 12; ++i) fish_ui_key(&ui, &tank, counter, now);
+            assert(f->phase == CAST_REEL && f->x == hooked.fishing.x);
+            fish_ui_tick(&ui, now + 0.1);
+            assert(fabs(f->x - hooked.fishing.x + f->direction * 0.038) < 1e-5);
+            fish_ui_tick(&ui, now + 0.3);
+            assert(f->pull_until < f->last);
+            ui = hooked;
+            f->turn = now + 0.1;
+            fish_ui_key(&ui, &tank, counter, now);
+            FishUI delayed = ui;
+            fish_ui_tick(&ui, now + 0.1);
+            float at_turn = f->x;
+            for (int i = 1; i <= 30; ++i)
+                fish_ui_key(&ui, &tank, counter, now + 0.1 + i * 0.01);
+            fish_ui_tick(&delayed, now + 0.4);
+            assert(f->direction == -hooked.fishing.direction && f->pull_until <= now + 0.1);
+            assert(fabs(f->x - delayed.fishing.x) < 1e-5);
+            assert(fabs(f->x - at_turn - f->direction * f->speed * 0.18) < 1e-5);
+            fish_ui_key(&ui, &tank, counter == FISH_LEFT ? FISH_RIGHT : FISH_LEFT, now + 0.41);
+            assert(f->pull_until > now + 0.60);
+            // Even a delayed frame must detect a crossing before the tug expires.
+            f->x = f->direction > 0 ? 0.04 : 0.96;
+            fish_ui_tick(&ui, now + 0.85);
             assert(f->phase == CAST_BROKEN);
             ui = hooked;
         }
@@ -428,6 +651,7 @@ static void check_fishing(void)
 
 int main(void)
 {
+    check_catch_cards();
     check_fishing();
     Tank tank, loaded;
     char snapshot[FISH_SNAPSHOT_CAP], copied[FISH_SNAPSHOT_CAP];
@@ -515,7 +739,7 @@ int main(void)
     assert(strcmp(legacy, copied) == 0);
 
     // Check geometry and markings independently of both dimensions and the colorways.
-    uint64_t fingerprints[640] = {0};
+    uint64_t fingerprints[FISH_SPECIES * FISH_VARIANT_COUNT] = {0};
     int distinct = 0;
     Tank lone = {.count = 1, .items = {tank.items[0]}};
     uint8_t *g = lone.items[0].genome;
@@ -640,5 +864,8 @@ int main(void)
     check_portal();
     check_menu();
     check_readers();
+    check_life();
+    check_frame_cache();
+    check_social();
     printf("%d distinct fish designs, palette, genome, swim animation, and menu checks passed\n", distinct);
 }

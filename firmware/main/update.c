@@ -17,6 +17,7 @@ void update_confirm_boot(void) {}
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
+#include <time.h>
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -117,9 +118,14 @@ static esp_err_t init_network(void)
     return err;
 }
 
+bool update_lan_available(void)
+{
+    return station_started && (xEventGroupGetBits(network) & GOT_IP);
+}
+
 bool update_internet_available(void)
 {
-    return station_started && (xEventGroupGetBits(network) & GOT_IP) && atomic_load(&online);
+    return update_lan_available() && atomic_load(&online);
 }
 
 // DNS and HTTP can block for seconds. Never run either in the display loop.
@@ -153,6 +159,11 @@ void update_poll(int64_t now)
 
     EventBits_t bits = xEventGroupGetBits(network);
     if (bits & GOT_IP) {
+        static bool started;
+        if (!started) {
+            esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+            started = esp_netif_sntp_init(&config) == ESP_OK;
+        }
         if (now >= next_check && !update_busy() && !atomic_load(&checking_internet)) {
             next_check = now + 30000000;
             atomic_store(&checking_internet, true);
@@ -257,18 +268,16 @@ static FishUpdate download(bool install, int panel)
     return FISH_UPDATE_FAILED;
 }
 
-static const char *const clock_server = "pool.ntp.org";
+
 
 static FishUpdate update_online(bool install, int panel)
 {
     EventBits_t bits = xEventGroupWaitBits(network, GOT_IP, pdFALSE, pdFALSE, pdMS_TO_TICKS(60000));
     if (!(bits & GOT_IP)) return FISH_UPDATE_NO_WIFI;
-    esp_sntp_config_t time = ESP_NETIF_SNTP_DEFAULT_CONFIG(clock_server);
-    if (esp_netif_sntp_init(&time) != ESP_OK) return FISH_UPDATE_FAILED;
-    FishUpdate result = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(12000)) == ESP_OK ?
-        download(install, panel) : FISH_UPDATE_FAILED;
-    esp_netif_sntp_deinit();
-    return result;
+    // The IP event can wake this task before update_poll starts SNTP.
+    for (int i=0; i<120 && time(NULL)<1700000000; ++i) vTaskDelay(pdMS_TO_TICKS(100));
+    if (time(NULL)<1700000000) return FISH_UPDATE_FAILED;
+    return download(install, panel);
 }
 
 static void run_update(void *argument)

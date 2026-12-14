@@ -6,10 +6,11 @@
 
 enum { FISH_VIRTUAL_BATTERY_PERCENT = 100 };
 
-typedef enum { FISH_AQUARIUM, FISH_HOME, FISH_COLLECTION, FISH_ACTIONS, FISH_SETTINGS, FISH_DEVICE, FISH_DECOR, FISH_PLACE, FISH_SERIAL, FISH_FLASH, FISH_FISHING } FishScreen;
+typedef enum { FISH_AQUARIUM, FISH_HOME, FISH_COLLECTION, FISH_ACTIONS, FISH_SETTINGS, FISH_DEVICE, FISH_DECOR, FISH_PLACE, FISH_SERIAL, FISH_FLASH, FISH_FISHING, FISH_SOCIAL, FISH_BOOK, FISH_BREED } FishScreen;
 typedef enum { FISH_LEFT, FISH_OK, FISH_RIGHT, FISH_HOLD } FishKey;
 typedef enum { FISH_EN, FISH_RU } FishLanguage;
-typedef enum { FISH_UI_NAVIGATION, FISH_UI_SAVE_TANK, FISH_UI_SAVE_LANGUAGE, FISH_UI_TRANSPORT, FISH_UI_UPDATE } FishUIChange;
+typedef enum { FISH_UI_NAVIGATION, FISH_UI_SAVE_TANK, FISH_UI_SAVE_LANGUAGE, FISH_UI_TRANSPORT, FISH_UI_UPDATE,
+    FISH_UI_CREATE, FISH_UI_JOIN, FISH_UI_INVITE, FISH_UI_ACCEPT, FISH_UI_DECLINE, FISH_UI_CANCEL, FISH_UI_RENAME } FishUIChange;
 
 typedef enum {
     FISH_UPDATE_IDLE, FISH_UPDATE_UNAVAILABLE, FISH_UPDATE_CHECKING, FISH_UPDATE_CURRENT,
@@ -32,14 +33,52 @@ typedef enum {
 
 typedef struct {
     CastPhase phase;
+    bool night, record;
+    int weather;
     uint32_t rng, odds;
     Fish fish;
     int decor, direction;
     double since, bite, last, turn, window, duration;
+    double pull_until, run_start;
     float x, depth, difficulty, speed;
 } Fishing;
 
 typedef struct {
+    uint16_t colors[FISH_SPECIES], grams[FISH_SPECIES];
+} FishBook;
+void fish_discover(FishBook *book, const Fish *fish, bool caught);
+void fish_book_merge(FishBook *book, const FishBook *other);
+int fish_mass(const Fish *fish);
+enum { SOCIAL_FRIENDS = 6, SOCIAL_DEVICES = 10, NICK_LIMIT = 12, NICK_BYTES = 2*NICK_LIMIT+1 };
+typedef struct {
+    bool active, russian;
+    int owner, row, column;
+    char text[NICK_BYTES];
+} NameEditor;
+bool fish_nick_valid(const char name[NICK_BYTES]);
+typedef struct {
+    uint8_t owner, count; // 0 is self, friends start at 1
+    Fish fish[FISH_MAX];
+} FishCatalog;
+
+typedef struct {
+    bool active, waiting, prompt, invite, yes;
+    int friends;
+    Fish avatar[SOCIAL_FRIENDS + 1], visitor;
+    char nick[SOCIAL_FRIENDS + 1][NICK_BYTES], alias[SOCIAL_FRIENDS + 1][NICK_BYTES];
+    bool nearby[SOCIAL_FRIENDS + 1];
+    FishCatalog catalogs[SOCIAL_DEVICES];
+    enum { SOCIAL_READY, SOCIAL_DENIED, SOCIAL_ERROR, SOCIAL_FULL, SOCIAL_TIMEOUT } status;
+} FishSocial;
+
+typedef struct {
+    FishSocial *social;
+    FishFrame *frame;
+    FishClock clock;
+    FishBook book;
+    int partner;
+    int social_owner, social_index;
+    NameEditor editor;
     FishScreen screen;
     Fishing fishing;
     FishReaders *readers;

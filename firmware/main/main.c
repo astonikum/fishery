@@ -3,6 +3,8 @@
 #include "settings.h"
 #include "esp_system.h"
 #include "radio.h"
+#include "social.h"
+#include <time.h>
 #include "bootloader_random.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
@@ -59,17 +61,58 @@ static uint8_t last_battery = 255;
 static FishUI ui;
 static int battery_percent = -1;
 static int64_t playback_origin;
+static FishBook stored_book;
+static int64_t clock_offset;
+static int utc_offset = 180; // Moscow default on standalone displays.
+static uint32_t last_hour, fallback_hour;
+
+static void world_clock(int64_t tick)
+{
+    int64_t seconds = time(NULL);
+    if (clock_offset) seconds = tick/1000000 + clock_offset;
+    else if (seconds < 1700000000) seconds = tick/1000000 + (int64_t)fallback_hour * 3600;
+    ui.clock.hour = seconds / 3600;
+    int hour = (seconds/60 + utc_offset + 1440) % 1440 / 60;
+    ui.clock.night = hour < 6 || hour >= 21;
+}
+
+static void save_progress(int64_t tick)
+{
+    static int64_t retry;
+    if (!storage_ready || tick < retry) return;
+    if (ui.clock.hour != last_hour) {
+        if (nvs_set_u32(flash,"hour",ui.clock.hour) == ESP_OK && nvs_commit(flash) == ESP_OK)
+            last_hour = ui.clock.hour;
+        else retry = tick + 30000000;
+    }
+    if (!memcmp(&stored_book,&ui.book,sizeof(stored_book))) return;
+    if (nvs_set_blob(flash,"guide1",&ui.book,sizeof(ui.book)) == ESP_OK && nvs_commit(flash) == ESP_OK)
+        stored_book = ui.book;
+    else {
+        ESP_LOGW(tag,"Cannot save fish guide");
+        retry = tick + 30000000;
+    }
+}
 static FishPassage passage;
 static FishArrival arrivals[FISH_MAX];
-static int link_side, link_percent;
-static int portal_top, portal_bottom = 1000; // thousandths of the display height
+typedef struct {
+    int side, percent, top, bottom;
+    uint8_t mac[RADIO_MAC];
+} Neighbor;
+static Neighbor neighbors[2] = {{.bottom=1000}};
+static Neighbor *edge = neighbors;
+static bool offer_second;
+static bool send_edge(const RadioPacket *packet)
+{
+    return radio_send_to(packet,edge == neighbors+1);
+}
 static bool exported;
 // Once the peer has saved the fish, only the trailing animation remains locally.
 static bool showing_tail;
 static Tank departing_tank;
 static FishArrival departing_arrivals[FISH_MAX];
 static bool radio_linked;
-static uint8_t radio_peer[RADIO_MAC];
+
 static int64_t next_radio_send;
 
 // A query is a short-lived offer, never a change of ownership. Y reserves
@@ -107,6 +150,10 @@ static esp_err_t save_with_radio(const Tank *next, const RadioJournal *journal)
         size += sizeof(*journal);
     }
     esp_err_t error = nvs_set_blob(flash, "snapshot", saved_blob, size);
+    if (error == ESP_ERR_NVS_NOT_ENOUGH_SPACE && ui.social) {
+        social_drop_cache();
+        error = nvs_set_blob(flash, "snapshot", saved_blob, size);
+    }
     if (error == ESP_OK) error = nvs_commit(flash);
     if (error == ESP_OK) {
         static FishArrival routes[FISH_MAX];
@@ -120,6 +167,7 @@ static esp_err_t save_with_radio(const Tank *next, const RadioJournal *journal)
         }
         memcpy(arrivals, routes, sizeof(arrivals));
         tank = *next;
+        for (int i=0;i<tank.count;++i) fish_discover(&ui.book,&tank.items[i],false);
         radio_journal = *journal;
     }
     return error;
@@ -264,17 +312,17 @@ static bool start_send(int index, bool solo)
     double clearance = fish_passage_clearance(&tank.items[index]);
     FishPanel panel = fish_panel(active_config.panel);
     double travel = solo ? clearance + 12 / FISH_SWIM_SPEED
-                         : fish_passage_wait(&tank, index, panel.width, panel.height, link_side, time,
+                         : fish_passage_wait(&tank, index, panel.width, panel.height, edge->side, time,
                                              arrivals, false, NULL);
     if (travel < 0) return false;
     double start = time + fmax(0, travel - clearance - 2.75);
     int start_y = -1;
-    if (!solo) fish_passage_wait(&tank, index, panel.width, panel.height, link_side, start,
+    if (!solo) fish_passage_wait(&tank, index, panel.width, panel.height, edge->side, start,
                                  arrivals, false, &start_y);
     automatic_departure = false;
     offer.kind = 0;
     exported = false;
-    passage = (FishPassage){index, link_side, false, time + travel, link_percent / 100.0, solo,
+    passage = (FishPassage){index, edge->side, false, time + travel, edge->percent / 100.0, solo,
                             solo ? time : start, start_y, 0};
     return true;
 }
@@ -287,16 +335,38 @@ static const FishPassage *visible_passage(double time)
     return &passage;
 }
 
+// Only skip views whose visible state is fully represented in FishUI.
+// Always finish entry fades, key animations and overlay transitions.
+static bool display_changed(double now)
+{
+    static FishUI previous;
+    static bool valid;
+    if ((ui.screen != FISH_HOME && ui.screen != FISH_SETTINGS && ui.screen != FISH_DEVICE) ||
+        (ui.social && ui.social->prompt) || passage.side ||
+        now-ui.entered_at < 0.17 || now-ui.scrolled_at < 0.12) {
+        valid = false;
+        return true;
+    }
+    if (valid && !memcmp(&previous,&ui,sizeof(ui))) return false;
+    previous = ui;
+    valid = true;
+    return true;
+}
+
 static void render_band(FishPanel display, int y, int rows, double now, double time, uint16_t *pixels)
 {
     const FishPassage *active = visible_passage(time);
     fish_ui_render_routes(&ui, showing_tail ? &departing_tank : &tank, display.width, display.height, y, rows, now, time,
                          battery_percent, esp_app_get_description()->version, active,
                          showing_tail ? departing_arrivals : arrivals, pixels);
-    if (link_side && ui.screen == FISH_AQUARIUM && (!active || !active->solo)) {
-        int top = (portal_top * display.height + 500) / 1000;
-        int bottom = (portal_bottom * display.height + 500) / 1000;
-        fish_draw_portal(display.width, display.height, y, rows, link_side, top, bottom, time, pixels);
+    if (edge->side && ui.screen == FISH_AQUARIUM && !(ui.social && ui.social->prompt) && (!active || !active->solo)) {
+        for (int i=0;i<2;++i) {
+            Neighbor *n = &neighbors[i];
+            if (!n->side) continue;
+            int top = (n->top * display.height + 500) / 1000;
+            int bottom = (n->bottom * display.height + 500) / 1000;
+            fish_draw_portal(display.width,display.height,y,rows,n->side,top,bottom,time,pixels);
+        }
     }
 }
 
@@ -320,8 +390,17 @@ static bool apply_key(FishKey key)
     double now = esp_timer_get_time() / 1000000.0;
     FishUIChange change = fish_ui_key(&next_ui, &next, key, now);
     esp_err_t error = ESP_OK;
+    if (change >= FISH_UI_CREATE && ui.social) {
+        if (change == FISH_UI_RENAME) {
+            if (social_rename(&next_ui.editor)) next_ui.editor.active = false;
+            else ui.social->status = SOCIAL_ERROR;
+        } else social_action(change);
+        if (change == FISH_UI_CREATE) next_ui.cursor = 0;
+        ui = next_ui;
+        return true;
+    }
     if (change == FISH_UI_TRANSPORT) {
-        if (!link_side || !storage_ready || !start_send(next_ui.fish, true)) next_ui.transport_failed_until = now + 1.5;
+        if (!edge->side || !storage_ready || !start_send(next_ui.fish, true)) next_ui.transport_failed_until = now + 1.5;
         ui = next_ui;
         return true;
     }
@@ -358,6 +437,7 @@ static bool apply_key(FishKey key)
         storage_ready = false;
         return false;
     }
+    fish_book_merge(&next_ui.book,&ui.book);
     ui = next_ui;
     if (ui.screen == FISH_SETTINGS) refresh_menu_config();
 #ifdef FISH_QEMU
@@ -496,7 +576,10 @@ static bool radio_command(const char *line)
     if (strcmp(line, "RADIO") == 0) {
 #ifdef FISH_QEMU
         reply("CAP HOST_NETWORK");
+        reply("CAP SOCIAL_LAN");
 #endif
+        reply("CAP CHAIN");
+        reply("CAP CLOCK");
         reply("CAP PORTAL_RANGE");
         uint8_t mac[RADIO_MAC];
         char result[19];
@@ -507,23 +590,34 @@ static bool radio_command(const char *line)
         } else reply("RADIO UNAVAILABLE");
         return true;
     }
+    if (!strncmp(line,"PORTAL_OTHER ",13)) {
+        int top, bottom;
+        if (neighbors[1].side && sscanf(line+13,"%4d %4d",&top,&bottom)==2 &&
+            top>=0 && top<bottom && bottom<=1000) {
+            neighbors[1].top=top;
+            neighbors[1].bottom=bottom;
+            neighbors[1].percent=(top+bottom+10)/20;
+            reply("PORTAL RANGE OK");
+        } else reply("PORTAL RANGE INVALID");
+        return true;
+    }
     if (!strncmp(line, "PORTAL_RANGE ", 13)) {
         int top, bottom;
         char extra;
-        if (!link_side || sscanf(line + 13, "%4d %4d %c", &top, &bottom, &extra) != 2 ||
+        if (!edge->side || sscanf(line + 13, "%4d %4d %c", &top, &bottom, &extra) != 2 ||
             top < 0 || bottom > 1000 || top >= bottom) {
             reply("PORTAL RANGE INVALID");
         } else {
-            if (top != portal_top || bottom != portal_bottom) {
+            if (top != edge->top || bottom != edge->bottom) {
                 offer.kind = 0;
                 if (automatic_departure && !exported) {
                     automatic_departure = false;
                     passage.side = 0;
                 }
             }
-            portal_top = top;
-            portal_bottom = bottom;
-            link_percent = (top + bottom + 10) / 20;
+            edge->top = top;
+            edge->bottom = bottom;
+            edge->percent = (top + bottom + 10) / 20;
             reply("PORTAL RANGE OK");
         }
         return true;
@@ -532,15 +626,19 @@ static bool radio_command(const char *line)
         if (radio_linked) {
             offer.kind = 0;
             automatic_departure = false;
+            social_link(NULL);
             radio_close();
             radio_linked = false;
-            link_side = 0;
+            edge->side = 0;
+            neighbors[1] = (Neighbor){0};
             if (passage.side && !passage.incoming && !showing_tail) passage.side = 0;
         }
         reply("PORTAL CLOSED");
         return true;
     }
-    if (!strncmp(line, "RADIO_LINK ", 11)) {
+    bool second = !strncmp(line,"RADIO_NEXT ",11);
+    bool chain = !strncmp(line,"RADIO_MAIN ",11);
+    if (second || chain || !strncmp(line, "RADIO_LINK ", 11)) {
         char side[6], address[13], secret[33], extra;
         uint8_t mac[RADIO_MAC], key[RADIO_KEY], self[RADIO_MAC];
         int percent;
@@ -549,18 +647,32 @@ static bool radio_command(const char *line)
             !decode_hex(address, mac, sizeof(mac)) || !decode_hex(secret, key, sizeof(key)) ||
             (mac[0] & 1) || !memcmp(mac, (uint8_t[RADIO_MAC]){0}, RADIO_MAC) || !radio_address(self) || !memcmp(self, mac, RADIO_MAC)) {
             reply("PORTAL ERROR FORMAT");
-        } else if (radio_linked && !memcmp(radio_peer, mac, sizeof(mac))) {
+        } else if (second) {
+            int dir = !strcmp(side,"LEFT") ? -1 : 1;
+            Neighbor *n = &neighbors[1];
+            if (!radio_linked || dir == edge->side || !memcmp(edge->mac,mac,RADIO_MAC) ||
+                (n->side ? memcmp(n->mac,mac,RADIO_MAC) != 0 : !radio_add(mac,key))) {
+                reply("PORTAL ERROR SECOND");
+            } else {
+                if (!n->side) {
+                    *n = (Neighbor){.side=dir,.percent=percent,.bottom=1000};
+                    memcpy(n->mac,mac,RADIO_MAC);
+                }
+                reply("PORTAL PAIRED");
+            }
+        } else if (radio_linked && !memcmp(edge->mac, mac, sizeof(mac))) {
             reply("PORTAL LINKED");
         } else if (!storage_ready || radio_linked || passage.side ||
-                   (radio_journal.outgoing.kind && memcmp(radio_journal.target, mac, sizeof(mac))) ||
+                   (!chain && radio_journal.outgoing.kind && memcmp(radio_journal.target, mac, sizeof(mac))) ||
                    !radio_open(mac, key)) {
             reply("PORTAL ERROR BUSY");
         } else {
-            memcpy(radio_peer, mac, sizeof(mac));
-            link_side = !strcmp(side, "LEFT") ? -1 : 1;
-            link_percent = percent;
-            portal_top = 0;
-            portal_bottom = 1000;
+            memcpy(edge->mac, mac, sizeof(mac));
+            edge->side = !strcmp(side, "LEFT") ? -1 : 1;
+            edge->percent = percent;
+            edge->top = 0;
+            edge->bottom = 1000;
+            social_link(key);
             radio_linked = true;
             next_radio_send = 0;
             reply("PORTAL LINKED");
@@ -573,9 +685,15 @@ static bool radio_command(const char *line)
         reply("OK HOST_NETWORK");
         return true;
     }
-    if (!strncmp(line, "AIR RX ", 7)) {
+    if (!strncmp(line, "LAN RX ", 7)) {
+        static uint8_t bytes[512];
+        size_t size = strlen(line + 7) / 2;
+        if (size <= sizeof(bytes) && decode_hex(line + 7, bytes, size)) social_lan_receive(bytes, size);
+        return true;
+    }
+    if (!strncmp(line, "AIR RX ", 7) || !strncmp(line,"AIR R2 ",7)) {
         RadioPacket packet;
-        reply(decode_hex(line + 7, (uint8_t *)&packet, sizeof(packet)) && radio_inject(&packet)
+        reply(decode_hex(line + 7, (uint8_t *)&packet, sizeof(packet)) && (line[5]!='2' || neighbors[1].side) && radio_inject(&packet,line[5]=='2')
               ? "OK AIR" : "ERR AIR");
         return true;
     }
@@ -597,74 +715,74 @@ static bool packet_fish(const RadioPacket *packet, Fish *fish)
 // Both displays map it independently, even when their resolutions differ.
 static double portal_row(uint8_t fraction)
 {
-    return (portal_top + (portal_bottom - portal_top) * fraction / 255.0) / 1000.0;
+    return (edge->top + (edge->bottom - edge->top) * fraction / 255.0) / 1000.0;
 }
 
 static bool fits_portal(FishPanel panel, const Fish *fish, double row)
 {
     int margin = fish_passage_margin(fish);
     int y = (int)round(row * (panel.height - 1));
-    int top = portal_top * panel.height / 1000;
-    int bottom = portal_bottom * panel.height / 1000;
+    int top = edge->top * panel.height / 1000;
+    int bottom = edge->bottom * panel.height / 1000;
     return y >= top + margin && y < bottom - margin &&
            y < panel.height - fish_sand_height(panel.height) - margin;
 }
 
 static void probe_portal(double time)
 {
-    if (time >= offer_until) offer.kind = 0;
-    if (passage.side || radio_journal.outgoing.kind || offer.kind || !tank.count ||
+
+    if ((ui.social && ui.social->prompt) || passage.side || radio_journal.outgoing.kind || offer.kind || !tank.count ||
         time < next_probe || ui.screen != FISH_AQUARIUM) return;
-    next_probe = time + 0.12;
+
     FishPanel panel = fish_panel(active_config.panel);
     for (int n = 0; n < tank.count; ++n) {
         probe_cursor %= tank.count;
         int i = probe_cursor++;
         const Fish *fish = &tank.items[i];
+        if (fish_sleeping(fish,ui.clock) || (fish->genome[0]==2 && fish->genome[1]==21)) continue;
         int y = -1;
-        double wait = fish_passage_wait(&tank, i, panel.width, panel.height, link_side,
+        double wait = fish_passage_wait(&tank, i, panel.width, panel.height, edge->side,
                                         time, arrivals, true, &y);
         double lead = wait - fish_passage_clearance(fish);
         if (lead < 0.15 || y < 0) continue;
         double row = y / (double)(panel.height - 1);
         int margin = fish_passage_margin(fish) + 2;
-        double low = portal_top / 1000.0 + margin / (double)(panel.height - 1);
-        double high = portal_bottom / 1000.0 - margin / (double)(panel.height - 1);
+        double low = edge->top / 1000.0 + margin / (double)(panel.height - 1);
+        double high = edge->bottom / 1000.0 - margin / (double)(panel.height - 1);
         if (low > high) continue;
         double target = fmin(high, fmax(low, row));
         if (fabs(target - row) * panel.height > 2 + lead * 6) continue;
-        uint8_t fraction = (uint8_t)round((target * 1000 - portal_top) * 255 / (portal_bottom - portal_top));
+        uint8_t fraction = (uint8_t)round((target * 1000 - edge->top) * 255 / (edge->bottom - edge->top));
         if (!fits_portal(panel, fish, portal_row(fraction))) continue;
-        Tank single = {.count = 1, .items = {*fish}};
-        char text[FISH_SNAPSHOT_CAP];
-        fish_encode(&single, text);
         offer = (RadioPacket){.kind = 'Q'};
         esp_fill_random(offer.id, RADIO_TX);
         offer.id[0] = fraction;
-        memcpy(offer.record, text + 5, RADIO_RECORD);
+        fish_encode_record(fish, offer.record);
+        offer_second = edge != neighbors;
         offer_until = time + 0.45;
-        radio_send(&offer);
+        send_edge(&offer);
         break;
     }
 }
 
 static void negotiate_passage(RadioPacket packet, const Fish *fish, int index, double time)
 {
-    if (packet.solo || ui.screen != FISH_AQUARIUM || passage.side || radio_journal.outgoing.kind) return;
+    if ((ui.social && ui.social->prompt) || packet.solo || ui.screen != FISH_AQUARIUM || passage.side || radio_journal.outgoing.kind) return;
     FishPanel panel = fish_panel(active_config.panel);
     double row = portal_row(packet.id[0]);
     if (packet.kind == 'Q') {
-        if (index < tank.count || tank.count == FISH_MAX || !fits_portal(panel, fish, row)) {
+        if (tank.count == FISH_MAX || !fits_portal(panel, fish, row)) {
             packet.kind = 'D';
-            radio_send(&packet);
+            send_edge(&packet);
             return;
         }
         // A simultaneous bid is won by the left tank. Never reserve both directions.
-        if (time < offer_until && (offer.kind == 'Y' || (offer.kind == 'Q' && link_side > 0))) return;
+        if (time < offer_until && (offer.kind == 'Y' || (offer.kind == 'Q' && edge->side > 0))) return;
         packet.kind = 'Y';
         offer = packet;
-        offer_until = time + 3.5;
-        radio_send(&packet);
+        offer_second = edge != neighbors;
+        offer_until = time + 6.0; // Includes approach, NVS commit and a delayed UART frame.
+        send_edge(&packet);
     } else if (offer.kind == 'Q' && time < offer_until && index < tank.count &&
                !memcmp(offer.id, packet.id, RADIO_TX) && !memcmp(offer.record, packet.record, RADIO_RECORD)) {
         if (packet.kind == 'D') {
@@ -672,64 +790,82 @@ static void negotiate_passage(RadioPacket packet, const Fish *fish, int index, d
             return;
         }
         int y = -1;
-        double wait = fish_passage_wait(&tank, index, panel.width, panel.height, link_side,
+        double wait = fish_passage_wait(&tank, index, panel.width, panel.height, edge->side,
                                         time, arrivals, true, &y);
         if (wait < fish_passage_clearance(fish) || y < 0) return;
         exported = false;
         automatic_departure = true;
         offer.kind = 0;
-        passage = (FishPassage){index, link_side, false, time + wait, row, false, time, y, 0};
+        passage = (FishPassage){index, edge->side, false, time + wait, row, false, time, y, 0};
     }
 }
 
 static void handle_radio(RadioPacket packet, double time)
 {
+    if (packet.kind >= 'a' && packet.kind <= 'z') {
+        if (ui.social && edge == neighbors) {
+            bool joining = !ui.social->active;
+            social_receive(&packet, !passage.side && ui.screen != FISH_FISHING);
+            if (joining && ui.social->active) ui.cursor = 0;
+        }
+        return;
+    }
     Fish fish;
     if (!packet_fish(&packet, &fish)) return;
     int index = 0;
     while (index < tank.count && memcmp(tank.items[index].genome, fish.genome, FISH_GENOME)) ++index;
     if (packet.kind == 'Q' || packet.kind == 'Y' || packet.kind == 'D') {
-        negotiate_passage(packet, &fish, index, time);
+        if (!offer.kind || offer_second == (edge != neighbors))
+            negotiate_passage(packet, &fish, index, time);
         return;
     }
     RadioJournal journal = radio_journal;
     if (packet.kind == 'F') {
         for (int i = 0; i < 8; ++i) {
             RadioReceipt *receipt = &journal.receipts[i];
-            if (!memcmp(receipt->peer, radio_peer, RADIO_MAC) && !memcmp(receipt->id, packet.id, RADIO_TX)) {
+            if (!memcmp(receipt->peer, edge->mac, RADIO_MAC) && !memcmp(receipt->id, packet.id, RADIO_TX)) {
                 packet.kind = 'A';
-                radio_send(&packet);
+                send_edge(&packet);
                 return;
             }
         }
-        bool reserved = offer.kind == 'Y' && !memcmp(offer.id, packet.id, RADIO_TX) &&
+        bool reserved = offer_second == (edge != neighbors) && offer.kind == 'Y' && !memcmp(offer.id, packet.id, RADIO_TX) &&
                         !memcmp(offer.record, packet.record, RADIO_RECORD);
-        if (index < tank.count || tank.count == FISH_MAX || journal.outgoing.kind ||
+        if ((index < tank.count && !reserved && !packet.solo) || tank.count == FISH_MAX || journal.outgoing.kind ||
             (reserved && ui.screen != FISH_AQUARIUM)) {
             packet.kind = 'N';
-            radio_send(&packet);
+            send_edge(&packet);
             return;
         }
         if (passage.side || ui.screen == FISH_FISHING || (ui.screen != FISH_AQUARIUM && !packet.solo)) return;
+        // Independent tanks can contain identical starter fish. After checking
+        // receipts, vary only the high byte of the swim seed on a collision.
+        // Leave the wire record intact so retries and ACKs match the sender.
+        _Static_assert(FISH_MAX < 256, "a free route byte must exist");
+        while (index < tank.count) {
+            ++fish.genome[8];
+            index = 0;
+            while (index < tank.count && memcmp(tank.items[index].genome, fish.genome, FISH_GENOME)) ++index;
+        }
         Tank next = tank;
         next.items[next.count++] = fish;
         RadioReceipt *receipt = &journal.receipts[journal.next_receipt];
-        memcpy(receipt->peer, radio_peer, RADIO_MAC);
+        memcpy(receipt->peer, edge->mac, RADIO_MAC);
         memcpy(receipt->id, packet.id, RADIO_TX);
         journal.next_receipt = (journal.next_receipt + 1) % 8;
         if (save_with_radio(&next, &journal) != ESP_OK) return;
 
         double clearance = fish_passage_clearance(&tank.items[index]);
-        double row = reserved ? portal_row(packet.id[0]) : link_percent / 100.0;
+        double row = reserved ? portal_row(packet.id[0]) : edge->percent / 100.0;
         offer.kind = 0;
-        passage = (FishPassage){index, link_side, true, time + clearance, row,
+        passage = (FishPassage){index, edge->side, true, time + clearance, row,
                                 packet.solo, time, -1, 0};
         arrivals[index] = (FishArrival){.center = passage.center, .row = passage.row, .side = passage.side};
         packet.kind = 'A';
-        radio_send(&packet);
+        send_edge(&packet);
         reply("PORTAL CHANGED");
     } else if ((packet.kind == 'A' || packet.kind == 'N') && journal.outgoing.kind &&
-               !memcmp(journal.target, radio_peer, RADIO_MAC) &&
+               !memcmp(journal.target, edge->mac, RADIO_MAC) &&
                !memcmp(journal.outgoing.id, packet.id, RADIO_TX) &&
                !memcmp(journal.outgoing.record, packet.record, RADIO_RECORD)) {
         Tank next = tank;
@@ -766,13 +902,32 @@ static void poll_radio(int64_t tick, double time)
 {
     if (!radio_linked || !storage_ready) return;
     RadioPacket packet;
-    while (radio_receive(&packet)) handle_radio(packet, time);
-    probe_portal(time);
+    bool second;
+    while (radio_receive(&packet,&second)) {
+        edge = &neighbors[second];
+        if (edge->side) handle_radio(packet,time);
+    }
+    if (time >= offer_until) offer.kind = 0;
+    // Both portals share one transfer journal. Rotate the first candidate
+    // and bind every offer, receipt and retry to its own neighbor.
+    if (time >= next_probe && !offer.kind && !passage.side) {
+        static unsigned turn;
+        for (int i=0;i<2 && !offer.kind;++i) {
+            edge = &neighbors[(turn+i)&1];
+            if (edge->side) probe_portal(time);
+        }
+        ++turn;
+        next_probe = time + 0.12;
+    }
+    edge = neighbors;
+    if (neighbors[1].side && !memcmp(radio_journal.target,neighbors[1].mac,RADIO_MAC))
+        edge = &neighbors[1];
     if (radio_journal.outgoing.kind && tick >= next_radio_send &&
-        !memcmp(radio_journal.target, radio_peer, RADIO_MAC)) {
-        radio_send(&radio_journal.outgoing);
+        !memcmp(radio_journal.target, edge->mac, RADIO_MAC)) {
+        send_edge(&radio_journal.outgoing);
         next_radio_send = tick + 500000;
     }
+    edge = neighbors;
 }
 
 static bool transfer_command(const char *line)
@@ -782,7 +937,7 @@ static bool transfer_command(const char *line)
     if (strcmp(line, "UNLINK") == 0) {
         if (radio_linked) radio_command("RADIO_UNLINK");
         showing_tail = false;
-        passage.side = link_side = 0;
+        passage.side = edge->side = 0;
         reply("OK UNLINKED");
         return true;
     }
@@ -794,10 +949,10 @@ static bool transfer_command(const char *line)
                  percent < 0 || percent > 100 || (strcmp(side, "LEFT") != 0 && strcmp(side, "RIGHT") != 0))
             reply("ERR LINK");
         else {
-            link_side = strcmp(side, "LEFT") == 0 ? -1 : 1;
-            link_percent = percent;
-            portal_top = 0;
-            portal_bottom = 1000;
+            edge->side = strcmp(side, "LEFT") == 0 ? -1 : 1;
+            edge->percent = percent;
+            edge->top = 0;
+            edge->bottom = 1000;
             reply("OK LINKED");
         }
         return true;
@@ -807,7 +962,7 @@ static bool transfer_command(const char *line)
     bool receive = length == 7 && strncmp(line, "RECEIVE", length) == 0;
     bool release = length == 7 && strncmp(line, "RELEASE", length) == 0;
     if (!send && !receive && !release) return false;
-    if (!link_side) { reply("ERR UNLINKED"); return true; }
+    if (!edge->side) { reply("ERR UNLINKED"); return true; }
     if (!args) { reply("ERR FORMAT"); return true; }
     double time = (esp_timer_get_time() - playback_origin) / 1000000.0;
     if (send) {
@@ -860,7 +1015,7 @@ static bool transfer_command(const char *line)
     }
     if (receive) {
         double clearance = fish_passage_clearance(&tank.items[index]);
-        passage = (FishPassage){index, link_side, true, time + clearance, link_percent / 100.0, solo, time, -1, 0};
+        passage = (FishPassage){index, edge->side, true, time + clearance, edge->percent / 100.0, solo, time, -1, 0};
         arrivals[index] = (FishArrival){.center = passage.center, .row = passage.row, .side = passage.side};
         reply("OK RECEIVED");
     } else {
@@ -888,18 +1043,16 @@ static void advance_passage(double time)
         }
     // Radio peers start at center - clearance. Legacy serial export waits for full exit.
     } else if (!exported && time >= passage.center + (radio_linked ? -clearance : clearance)) {
-        Tank single = {.count = 1, .items = {tank.items[passage.index]}};
-        char text[FISH_SNAPSHOT_CAP];
-        fish_encode(&single, text);
-        text[5 + 2 * FISH_GENOME + 1] = 0;
+        const Fish *fish = &tank.items[passage.index];
+        _Static_assert(RADIO_RECORD == 2 * FISH_GENOME + 1, "Radio record width");
         if (radio_linked) {
             RadioJournal journal = radio_journal;
-            memcpy(journal.target, radio_peer, RADIO_MAC);
+            memcpy(journal.target, neighbors[passage.side != neighbors[0].side].mac, RADIO_MAC);
             journal.outgoing = (RadioPacket){.kind = 'F', .solo = passage.solo};
             if (automatic_departure) memcpy(journal.outgoing.id, offer.id, RADIO_TX);
             else esp_fill_random(journal.outgoing.id, RADIO_TX);
             automatic_departure = false;
-            memcpy(journal.outgoing.record, text + 5, RADIO_RECORD);
+            fish_encode_record(fish,journal.outgoing.record);
             if (save_with_radio(&tank, &journal) != ESP_OK) {
                 passage.side = 0;
                 reply("PORTAL ERROR STORAGE");
@@ -907,7 +1060,8 @@ static void advance_passage(double time)
             }
             next_radio_send = 0;
         } else {
-            memcpy(text, "FISH ", 5);
+            char text[5+RADIO_RECORD+1] = "FISH ";
+            fish_encode_record(fish,text+5);
             reply(text);
         }
         exported = true;
@@ -1124,6 +1278,29 @@ static void command(char *line)
         reply("OK INFO, DEVICE, RADIO, RADIO_LINK <side> <row%> <MAC> <key>, RADIO_UNLINK, PORTAL_RANGE <top> <bottom>, CONFIG, CONFIG PUT|BATTERY|DISPLAY|KEYS|REBOOT|RESET, WIFI LIST|READ|ADD|CHANGE|DEL|MOVE|CLEAR, UI, GET, PUT <base> <next>, KEY LEFT|OK|RIGHT|HOLD, LINK LEFT|RIGHT <row%>, UNLINK, SEND <index>, RECEIVE <record> [FAST], RELEASE <record>, HELP");
         return;
     }
+#ifdef FISH_QEMU
+    if (!strncmp(line,"NICK ",5) && ui.social && line[5] >= '0' && line[5] <= '0'+ui.social->friends && !line[6]) {
+        int i = line[5]-'0';
+        char status[96];
+        snprintf(status,sizeof(status),"NICK %d LAN=%d NAME=%s ALIAS=%s",i,ui.social->nearby[i],
+                 ui.social->nick[i],ui.social->alias[i]);
+        reply(status);
+        return;
+    }
+    if (!strcmp(line, "SOCIAL") && ui.social) {
+        char status[96];
+        int own = tank.count, friends = 0;
+        for (int i = 0; i < SOCIAL_DEVICES; i++) {
+            FishCatalog *c = &ui.social->catalogs[i];
+            if (c->owner) friends += c->count;
+            else own += c->count;
+        }
+        snprintf(status, sizeof(status), "SOCIAL ACTIVE=%d WAIT=%d PROMPT=%d FRIENDS=%d OWN=%d OTHER=%d",
+                 ui.social->active, ui.social->waiting, ui.social->prompt, ui.social->friends, own, friends);
+        reply(status);
+        return;
+    }
+#endif
     if (strcmp(line, "UI") == 0) {
         char status[96];
         snprintf(status, sizeof(status), "UI %s %s FISH=%d ITEM=%d BATTERY=%d",
@@ -1140,6 +1317,29 @@ static void command(char *line)
         char response[20];
         snprintf(response, sizeof(response), "OK KEY %.5s", line + 4);
         reply(response);
+        return;
+    }
+    if (!strncmp(line,"CLOCK ",6)) {
+        long long epoch;
+        int offset;
+        if (sscanf(line+6,"%lld %d",&epoch,&offset) != 2 || epoch<1700000000 || epoch>4102444800LL ||
+            offset < -720 || offset > 840) reply("ERR CLOCK");
+        else {
+            clock_offset = epoch - esp_timer_get_time()/1000000;
+            utc_offset = offset;
+            reply("OK CLOCK");
+        }
+        return;
+    }
+    if (!strcmp(line,"GUIDE")) {
+        char result[96];
+        int count=0, best=0;
+        for(int i=0;i<FISH_SPECIES;++i) {
+            count += !!ui.book.colors[i];
+            if (ui.book.grams[i]>best) best=ui.book.grams[i];
+        }
+        snprintf(result,sizeof(result),"GUIDE %d/%d BEST=%d NIGHT=%d",count,FISH_SPECIES,best,ui.clock.night);
+        reply(result);
         return;
     }
     if (strcmp(line, "INFO") == 0) {
@@ -1266,27 +1466,37 @@ enum { QEMU_BAND_ROWS = 64 };
 static volatile uint32_t *const lcd = (void *)0x21000000;
 static uint32_t *const framebuffer = (void *)0x20000000;
 
+// RGB565 channel replication has no cross-byte carries. Expand the two
+// halves independently once at startup instead of shifting every pixel.
+static uint32_t low_rgb[256], high_rgb[256];
+static uint32_t expand_rgb(uint16_t pixel)
+{
+    uint32_t r = pixel >> 11, g = (pixel >> 5) & 63, b = pixel & 31;
+    return ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+}
+
 static void init_virtual_display(FishPanel display)
 {
     ESP_ERROR_CHECK(REG_READ(SYSCON_DATE_REG - 4) == 0x51454d55 ? ESP_OK : ESP_ERR_NOT_SUPPORTED);
     lcd[1] = ((uint32_t)display.width << 16) | display.height;
     // QEMU's display surface requires a four-byte-aligned stride, including at 135 pixels.
     lcd[6] = 32;
+    for (int i=0;i<256;++i) {
+        low_rgb[i] = expand_rgb(i);
+        high_rgb[i] = expand_rgb(i<<8);
+    }
 }
 
 static void refresh_virtual_display(FishPanel display, double now, double time, uint16_t *pixels)
 {
-    if (lcd[5]) return;
+    if (lcd[5] || !display_changed(now)) return;
     for (int y = 0; y < display.height; y += QEMU_BAND_ROWS) {
         int rows = display.height - y < QEMU_BAND_ROWS ? display.height - y : QEMU_BAND_ROWS;
         render_band(display, y, rows, now, time, pixels);
         uint32_t *target = framebuffer + y * display.width;
         for (int i = 0; i < display.width * rows; ++i) {
-            uint32_t red = pixels[i] >> 11;
-            uint32_t green = (pixels[i] >> 5) & 63;
-            uint32_t blue = pixels[i] & 31;
-            target[i] = ((red << 3 | red >> 2) << 16) |
-                        ((green << 2 | green >> 4) << 8) | (blue << 3 | blue >> 2);
+            uint16_t pixel = pixels[i];
+            target[i] = pixel ? low_rgb[pixel & 255] | high_rgb[pixel >> 8] : 0;
         }
     }
     lcd[2] = 0;
@@ -1332,6 +1542,13 @@ void app_main(void)
 #endif
     if (storage_ready) {
         error = read_device_id(ui.uuid);
+        size_t bytes = sizeof(stored_book);
+        if (nvs_get_blob(flash,"guide1",&stored_book,&bytes) == ESP_OK && bytes == sizeof(stored_book))
+            ui.book = stored_book;
+        for (int i=0;i<tank.count;++i) fish_discover(&ui.book,&tank.items[i],false);
+        if (nvs_get_u32(flash,"hour",&last_hour) != ESP_OK) last_hour = 9;
+        fallback_hour = last_hour;
+        if (error == ESP_OK) ui.social = social_init(flash,&ui.book);
         if (error != ESP_OK) ESP_LOGE(tag, "Device UUID unavailable: %s", esp_err_to_name(error));
         refresh_flash_stats(&ui);
         ui.update = update_status();
@@ -1365,6 +1582,13 @@ void app_main(void)
 #endif
     uint16_t *pixels = heap_caps_malloc(display.width * band_rows * sizeof(*pixels), MALLOC_CAP_DMA);
     configASSERT(pixels);
+    ui.frame = fish_frame_create(); // NULL keeps the low-memory render path.
+#ifndef FISH_QEMU
+    // Keep a single-buffer fallback for low-memory boards.
+    size_t band_bytes = display.width * band_rows * sizeof(*pixels);
+    uint16_t *spare = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > 65536 + band_bytes
+        ? heap_caps_malloc(band_bytes,MALLOC_CAP_DMA) : NULL;
+#endif
     playback_origin = esp_timer_get_time();
     if (storage_ready) update_confirm_boot();
     reply("READY FISHERY/1");
@@ -1382,19 +1606,37 @@ void app_main(void)
 #ifndef FISH_QEMU
         ui.online = update_internet_available();
 #endif
+        world_clock(tick);
         fish_ui_tick(&ui, now);
+        save_progress(tick);
         advance_passage(time);
         poll_radio(tick, time);
+        if (ui.social) social_poll(tick, &tank);
 #ifdef FISH_QEMU
         refresh_virtual_display(display, now, time, pixels);
 #else
-        for (int y = 0; y < display.height; y += LCD_BAND_ROWS) {
-            int rows = display.height - y < LCD_BAND_ROWS ? display.height - y : LCD_BAND_ROWS;
-            render_band(display, y, rows, now, time, pixels);
-            for (int i = 0; i < display.width * rows; ++i)
-                pixels[i] = __builtin_bswap16(pixels[i]);
-            ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y, display.width, y + rows, pixels));
-            if (!xSemaphoreTake(transferred, pdMS_TO_TICKS(LCD_TIMEOUT_MS))) ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
+        if (display_changed(now)) {
+            bool pending = false;
+            for (int y = 0; y < display.height; y += LCD_BAND_ROWS) {
+                int rows = display.height - y < LCD_BAND_ROWS ? display.height - y : LCD_BAND_ROWS;
+                render_band(display, y, rows, now, time, pixels);
+                for (int i = 0; i < display.width * rows; ++i)
+                    pixels[i] = __builtin_bswap16(pixels[i]);
+                // SPI owns the previous band until its completion callback.
+                if (pending && !xSemaphoreTake(transferred,pdMS_TO_TICKS(LCD_TIMEOUT_MS)))
+                    ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
+                ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y, display.width, y + rows, pixels));
+                pending = spare != NULL;
+                if (spare) {
+                    uint16_t *sent = pixels;
+                    pixels = spare;
+                    spare = sent;
+                } else if (!xSemaphoreTake(transferred,pdMS_TO_TICKS(LCD_TIMEOUT_MS))) {
+                    ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
+                }
+            }
+            if (pending && !xSemaphoreTake(transferred,pdMS_TO_TICKS(LCD_TIMEOUT_MS)))
+                ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
         }
 #endif
         vTaskDelay(pdMS_TO_TICKS(FRAME_DELAY_MS));

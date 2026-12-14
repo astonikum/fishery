@@ -260,8 +260,28 @@ final class Workspace: ObservableObject {
 
     deinit { proximityTimer?.invalidate() }
 
+    private func localTime() -> FishClock {
+        let now = Date()
+        let hour = Calendar.current.component(.hour, from: now)
+        return FishClock(hour: UInt32(now.timeIntervalSince1970 / 3600), night: hour < 6 || hour >= 21)
+    }
+
+    private func guideFile(_ id: UUID) -> URL {
+        folder.appendingPathComponent(id.uuidString + ".guide")
+    }
+
+    private func storeGuide(_ menu: FishUI, id: UUID) {
+        let data = withUnsafeBytes(of: menu.book) { Data($0) }
+        do { try data.write(to: guideFile(id), options: .atomic) }
+        catch { self.error = error.localizedDescription }
+    }
+
     private func virtualMenu(_ device: Device) -> FishUI {
         var menu = fish_ui_init(device.russian == true ? FISH_RU : FISH_EN)
+        menu.clock = localTime()
+        if let data = try? Data(contentsOf: guideFile(device.id)), data.count == MemoryLayout<FishBook>.size {
+            _ = withUnsafeMutableBytes(of: &menu.book) { data.copyBytes(to: $0) }
+        }
         menu.virtual_device = true
         menu.update = FISH_UPDATE_IDLE
         return menu
@@ -373,7 +393,12 @@ final class Workspace: ObservableObject {
         let stored = snapshots[id]
         var tank = stored.flatMap(Collection.decode) ?? Tank()
         let now = ProcessInfo.processInfo.systemUptime
+        let previousBook = menu.book
+        menu.clock = localTime()
         let change = fish_ui_key(&menu, &tank, key.input, now)
+        if withUnsafeBytes(of: previousBook, { Data($0) }) != withUnsafeBytes(of: menu.book, { Data($0) }) {
+            storeGuide(menu, id: id)
+        }
         do {
             if change == FISH_UI_SAVE_TANK {
                 guard stored != nil else { return false }
@@ -422,6 +447,12 @@ final class Workspace: ObservableObject {
         if device.type == .virtual {
             let id = device.id
             guest.onWindowChange = { [weak self] frame in self?.guestFrames[id] = frame }
+            guest.serial.broadcastLAN = { [weak self] packet in
+                guard let self else { return }
+                for (other, receiver) in self.guests where other != id && receiver.running {
+                    receiver.serial.deliverLAN(packet)
+                }
+            }
             connections[id] = guest.serial
         }
         guests[device.id] = guest
@@ -586,31 +617,37 @@ final class Workspace: ObservableObject {
 
     private func connectRadios(at seams: Set<Seam>, frames: [UUID: CGRect]) {
         var pairs: [Seam: (left: String, right: String, commands: [UUID: String])] = [:]
-        var commands: [UUID: String] = [:]
-        var ranges: [UUID: Range<Int>] = [:]
+        typealias Neighbor = (id: UUID, command: String, range: Range<Int>, right: Bool)
+        var links: [UUID: [Neighbor]] = [:]
+        func available(_ id: UUID, right: Bool) -> Bool {
+            guard let existing = links[id]?.first else { return true }
+            return connections[id]?.supportsChain == true && existing.right != right && links[id]?.count == 1
+        }
         let ordered = seams.sorted {
             let first = radioPairs[$0] != nil, second = radioPairs[$1] != nil
             if first != second { return first }
             return ($0.left.uuidString, $0.right.uuidString) < ($1.left.uuidString, $1.right.uuidString)
         }
         for seam in ordered {
-            guard commands[seam.left] == nil, commands[seam.right] == nil,
+            guard available(seam.left, right: true), available(seam.right, right: false),
                   let a = frames[seam.left], let b = frames[seam.right] else { continue }
             let leftAddress = peerAddress(seam.left)
             let rightAddress = peerAddress(seam.right)
             let bottom = max(a.minY, b.minY)
             let top = min(a.maxY, b.maxY)
             guard top > bottom else { continue }
-            // Scale each half independently. The screens may have different sizes.
-            for (id, frame) in [(seam.left, a), (seam.right, b)] {
-                let start = Int((1000 * (frame.maxY - top) / frame.height).rounded())
-                let end = Int((1000 * (frame.maxY - bottom) / frame.height).rounded())
-                ranges[id] = start..<end
+            func attach(_ commands: [UUID: String]) {
+                for (id, other, frame) in [(seam.left, seam.right, a), (seam.right, seam.left, b)] {
+                    guard let command = commands[id] else { continue }
+                    let start = Int((1000 * (frame.maxY - top) / frame.height).rounded())
+                    let end = Int((1000 * (frame.maxY - bottom) / frame.height).rounded())
+                    links[id, default: []].append((other, command, start..<end, id == seam.left))
+                }
             }
             if let pair = radioPairs[seam], leftAddress == nil || pair.left == leftAddress,
                rightAddress == nil || pair.right == rightAddress {
                 pairs[seam] = pair
-                commands.merge(pair.commands) { current, _ in current }
+                attach(pair.commands)
                 continue
             }
             guard let left = leftAddress, let right = rightAddress, left != right else { continue }
@@ -621,23 +658,28 @@ final class Workspace: ObservableObject {
             let link = [seam.left: "RADIO_LINK RIGHT \(rowA) \(right) \(key)",
                         seam.right: "RADIO_LINK LEFT \(rowB) \(left) \(key)"]
             pairs[seam] = (left, right, link)
-            commands.merge(link) { current, _ in current }
+            attach(link)
         }
         radioPairs = pairs
         for (id, connection) in connections {
-            connection.simulatedPeer = nil
-            connection.updatePortal(commands[id], range: ranges[id])
-        }
-        for seam in pairs.keys where guestFrames[seam.left] != nil {
-            connections[seam.left]?.simulatedPeer = connections[seam.right]
-            connections[seam.right]?.simulatedPeer = connections[seam.left]
+            let neighbors = links[id] ?? []
+            let first = neighbors.first
+            let second = neighbors.dropFirst().first
+            connection.simulatedPeer = first.flatMap { guestFrames[$0.id] == nil ? nil : connections[$0.id] }
+            connection.otherPeer = second.flatMap { guestFrames[$0.id] == nil ? nil : connections[$0.id] }
+            connection.updatePortal(first?.command, range: first?.range, other: second?.command, otherRange: second?.range)
         }
     }
 
     private func checkProximity() {
-        for (id, state) in menus where state.screen == FISH_FISHING {
+        let clock = localTime()
+        for (id, state) in menus where state.screen == FISH_FISHING || state.clock.hour != clock.hour || state.clock.night != clock.night {
             var menu = state
+            menu.clock = clock
             fish_ui_tick(&menu, ProcessInfo.processInfo.systemUptime)
+            if menu.fishing.phase == CAST_LANDED && state.fishing.phase != CAST_LANDED {
+                storeGuide(menu, id: id)
+            }
             menus[id] = menu
         }
         let now = ProcessInfo.processInfo.systemUptime - startedAt
@@ -795,6 +837,8 @@ final class Workspace: ObservableObject {
         for (index, entry) in entries.enumerated() where
             (selectedFish == nil || index == selectedFish) && !occupied.contains(entry.id) && !departing.contains(entry.id) {
             guard var fish = Collection.fish(in: entry.record) else { continue }
+            if selectedFish == nil, let clock = menus[source]?.clock,
+               fish_sleeping(&fish, clock) || (entry.genome[0] == 2 && entry.genome[1] == 21) { continue }
             let margin = CGFloat(fish_passage_margin(&fish) + 1) * aquariumZoom
             let bottom = max(waterBottom(a), waterBottom(b)) + margin
             let top = min(a.maxY, b.maxY) - margin

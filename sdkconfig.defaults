@@ -8,3 +8,6 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
 # Revert an OTA image that reboots before completing startup.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_MBEDTLS_HAVE_TIME_DATE=y
+
+# Fit the OTA slot without removing features or assertions.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

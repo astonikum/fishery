@@ -16,7 +16,7 @@ static void ripple(MenuSurface s, int x, int y, int r, uint16_t light)
     }
 }
 
-static void fishing_water(MenuSurface s, int bottom, double now)
+static void fishing_water(MenuSurface s, int bottom, double now, int weather, bool night)
 {
     // Software water shader. Interference between two swells and wind ripples
     // drives a stepped palette. Absolute coordinates keep DMA bands in sync.
@@ -27,17 +27,51 @@ static void fishing_water(MenuSurface s, int bottom, double now)
         -30,-30,-29,-29,-28,-26,-25,-23,-21,-19,-17,-14,-11,-9,-6,-3,
     };
     int tick = (int)(now * 6);
-    int t = (int)(now * 24);
+    int t = (int)(now * (weather==2 ? 40 : weather==0 ? 15 : 24));
     for (int y = s.top; y < min_int(s.bottom, bottom); ++y) {
         uint16_t *row = s.pixels + (y - s.top) * s.width;
         int a = 4*y + t + swell[(y - t/3) & 63] / 3;
         int b = 7*y - t + swell[(2*y + t/2) & 63] / 4;
-        for (int x = 0; x < s.width; ++x) {
+        // The three waves repeat every 64 pixels. Fog has its own period.
+        int8_t wave[64];
+        for (int x = 0; x < min_int(64, s.width); ++x) {
             int flow = swell[(2*x + y + t/2) & 63];
             int z = swell[(x + a + flow/4) & 63] + swell[(b - 2*x + flow/8) & 63]
                   + swell[(x*3 + y*13 + t*2) & 63] / 2;
-            row[x] = z > 69 ? 0x8e78 : z > 57 ? 0x2493 : z > 34 ? 0x030f :
+            if (weather == 3) wave[x] = z;
+            if (night) row[x] = z>64 ? 0x6bb2 : z>40 ? 0x21cd : z>8 ? 0x10e8 : z>-30 ? 0x0865 : 0x0023;
+            else row[x] = z > 69 ? 0x8e78 : z > 57 ? 0x2493 : z > 34 ? 0x030f :
                      z > 3 ? 0x024c : z > -35 ? 0x01aa : 0x0148;
+        }
+        for (int x = 64; x < s.width; x += 64)
+            memcpy(row + x, row, min_int(64, s.width - x) * sizeof(*row));
+        if (weather == 3) {
+            for (int x = 0; x < s.width; ++x) {
+                if (swell[(y*3 + x/6 - t/5)&63] + swell[(x/2 + t/7)&63]/3 <= 12) continue;
+                bool bright = wave[x & 63] > 20;
+                row[x] = night ? (bright ? 0x52cf : 0x31eb) : (bright ? 0x8575 : 0x54b2);
+            }
+        }
+    }
+    if (weather == 3) {
+        for (int i=0; i<bottom/4; ++i) {
+            int x = (tick/2 + i*47) % (s.width+64) - 48;
+            int y = i*23 % bottom;
+            rect(s,x,y,32+i%15,2,night ? 0x2129 : 0x6472);
+            rect(s,x+7,y-1,15,1,night ? 0x31aa : 0x8555);
+        }
+    } else if (weather) {
+        bool storm = weather==2;
+        for (int i=0; i<(storm ? 58 : 25); ++i) {
+            int y = (i*37 + tick*9) % bottom;
+            int x = (i*71 + tick*(storm ? 5 : 1)) % s.width;
+            if ((tick+i)%9==0) ripple(s,x,y,3,0x8515);
+            else thread_line(s,x,y,x+(storm ? 4 : 1),y+5,night ? 0x4270 : 0x9618);
+        }
+        if (storm && tick%73<2) {
+            thread_line(s, s.width/3,0,s.width/3-6,9,WHITE);
+            thread_line(s, s.width/3-6,9,s.width/3+1,8,WHITE);
+            thread_line(s, s.width/3+1,8,s.width/3-5,20,WHITE);
         }
     }
     for (int i = 0; i < bottom / 6; ++i) {
@@ -109,13 +143,19 @@ static void pier(MenuSurface s, int y, int bottom)
     rect(s, cx + 9, y + 5, 4, 2, 0x0126);
 }
 
-static const char *catch_kind(const FishUI *ui)
+static const char *species_name(const FishUI *ui, int kind)
 {
     static const char *const species_ru[] = {
         "ТРЕСКА","РЫБА-БАБОЧКА","УДИЛЬЩИК","РЫБА-КЛОУН","КРЫЛАТКА","ПЕТУШОК",
         "МУРЕНА","ЩУКА","ТУНЕЦ","ДИСКУС","КОИ","РЫБА-ИГЛОБРЮХ","МОРСКОЙ КОНЕК",
-        "РЫБА-МЕЧ","ЛЕТУЧАЯ РЫБА","РЫБА-ЛУНА"
+        "РЫБА-МЕЧ","ЛЕТУЧАЯ РЫБА","РЫБА-ЛУНА","РИФОВАЯ АКУЛА","ПАРУСНИК","МАНДАРИНКА",
+        "МАНТА","МЕДУЗА","МОРСКАЯ ЗВЕЗДА","ДРАКОН СОЛНЦА","КОРОНА БЕЗДНЫ"
     };
+    return word(ui, fish_design_name(2, kind), species_ru[kind]);
+}
+
+static const char *catch_kind(const FishUI *ui)
+{
     static const char *const items[DECOR_KINDS][2] = {
         {"RIBBON KELP","ЛАМИНАРИЯ"},{"GOLDEN KELP","ЗОЛОТАЯ ТРАВА"},{"BLUE KELP","СИНЯЯ ТРАВА"},
         {"TREASURE CHEST","СУНДУК"},{"SKULL","ЧЕРЕП"},{"ROCKS","КАМНИ"},{"CORAL","КОРАЛЛ"},
@@ -124,8 +164,7 @@ static const char *catch_kind(const FishUI *ui)
     };
     const Fishing *f = &ui->fishing;
     if (f->decor >= 0) return items[f->decor][ui->language];
-    int kind = f->fish.genome[1];
-    return word(ui, fish_design_name(2, kind), species_ru[kind]);
+    return species_name(ui, f->fish.genome[1]);
 }
 
 static const char catch_art[2][16][17] = {
@@ -147,69 +186,137 @@ static const char catch_art[2][16][17] = {
         ".gttttttttttttg.",
         "..gggggggggggg..",
     },
-    { // Release — a fish returning to the waves
-        "..cccccccccccc..",
-        ".cbbbbbbbbbbbbc.",
-        "cbbbbbbbbbbbbbbc",
-        "cbbbbbbwwwwbbbbc",
-        "cbyybbwwwwwwbbbc",
-        "cbbyywwwwwkkwbbc",
-        "cbbbywwwwwkkwwbc",
-        "cbbyywwwwwwwwbbc",
-        "cbyybbbyyyybbbbc",
-        "cbbbbbbbbbbbbbbc",
-        "cbccbbccbbccbbbc",
-        "ccttccbbccbbccbc",
-        "cbttttttttttttcc",
-        "cbttttccccctttbc",
-        ".cbbbbbbbbbbbbc.",
-        "..cccccccccccc..",
+    { // Release
+        "..rrrrrrrrrrrr..",
+        ".rkkkkkkkkkkkkr.",
+        "rkkkkkkkkkkkkkkr",
+        "rkkRRkkkkkkRRkkr",
+        "rkkRRRkkkkRRRkkr",
+        "rkkkRRRkkRRRkkkr",
+        "rkkkkRRRRRRkkkkr",
+        "rkkkkkRRRRkkkkkr",
+        "rkkkkkRRRRkkkkkr",
+        "rkkkkRRRRRRkkkkr",
+        "rkkkRRRkkRRRkkkr",
+        "rkkRRRkkkkRRRkkr",
+        "rkkRRkkkkkkRRkkr",
+        "rkkkkkkkkkkkkkkr",
+        ".rkkkkkkkkkkkkr.",
+        "..rrrrrrrrrrrr..",
     },
 };
+
+typedef struct {
+    uint32_t minimum; // Millionths of a percent, before display rounding.
+    uint16_t color;
+    const char *label[2];
+} CatchRank;
+
+static const CatchRank *catch_rank(uint32_t odds)
+{
+    static const CatchRank ranks[] = {
+        {600000, 0xbdf7, {"COMMON", "ОБЫЧНЫЙ"}},
+        {250000, 0x674e, {"UNCOMMON", "НЕОБЫЧНЫЙ"}},
+        {100000, 0x5d5f, {"RARE", "РЕДКИЙ"}},
+        { 20000, 0xc47f, {"SPECIAL", "ОСОБЫЙ"}},
+        {  5000, 0xfe87, {"LEGENDARY", "ЛЕГЕНДАРНЫЙ"}},
+        {     0, 0xfaeb, {"SUPREME", "SUPREME"}},
+    };
+    const CatchRank *rank = ranks;
+    while (odds < rank->minimum) ++rank;
+    return rank;
+}
+
+// A condensed 8x12 pixel face keeps long species names and both numbers
+// legible on the 135-pixel panel. Keep all five columns of the source glyph.
+static int catch_width(const char *text, int scale, bool narrow)
+{
+    int width = text_width(text,1);
+    return narrow ? (width+1)/6*9-1 : width*scale;
+}
+
+static void catch_text(MenuSurface s, int x, int y, const char *text, int scale, bool narrow, uint16_t color)
+{
+    if (!narrow) {
+        text_at(s,x,y,text,scale,color);
+        return;
+    }
+    static const int dx[] = {0,2,3,5,6,8}, dy[] = {0,2,3,5,7,9,10,12};
+    if (y+12 <= s.top || y >= s.bottom) return;
+    while (*text) {
+        const uint8_t *rows = glyph(next_code(&text));
+        for (int j=0;j<7;++j)
+            for (int i=0;i<5;++i)
+                if (rows[j] & (16 >> i))
+                    rect(s,x+dx[i],y+dy[j],dx[i+1]-dx[i],dy[j+1]-dy[j],color);
+        x += 9;
+    }
+}
 
 static void catch_card(MenuSurface s, const FishUI *ui, int h, double now)
 {
     const Fishing *f = &ui->fishing;
-    int cx = s.width / 2, step = h >= 180 ? 16 : h < 100 ? 8 : 10;
-    int base = h < 100 ? 1 : h - 4 * step - 33;
     bool item = f->decor >= 0;
-    rect(s, 0, 0, s.width, h, INK);
-    if (h >= 100) header(s, word(ui, "CATCH", "УЛОВ"), 12, 1);
-    if (h >= 100) {
-        reef(s, base - 4);
-        int size = min_int(h >= 180 ? 56 : 36, base - 22);
-        int mid = (base + 8) / 2;
-        if (item) decor_draw(f->decor, s.width, s.top, s.bottom - s.top, cx - size/2,
-                             mid + size/2, size, size, now, s.pixels);
-        else {
-            int a = max_int(12, s.top), b = min_int(base - 4, s.bottom);
-            if (b > a) fish_draw_sprite(&f->fish, s.width, a, b-a, cx, mid,
-                min_int(145, (base - 18) * 100 / (f->fish.genome[3] * 3 / 2 + 5)), now, s.pixels + (a - s.top) * s.width);
+    const CatchRank *rank = catch_rank(f->odds);
+    const char *kind = catch_kind(ui), *label = rank->label[ui->language];
+    int scale = s.width >= 135 && h >= 200 ? 2 : 1;
+    bool narrow = scale == 2 && s.width < 172;
+    int title_scale = h >= 180 ? 2 : 1;
+    int cx = s.width/2, top = 12*title_scale;
+    int kind_w = catch_width(kind,scale,narrow), badge_w = catch_width(label,scale,narrow) + 8*scale;
+    int total = kind_w + 5*scale + badge_w;
+    bool wrap = total > s.width - 4*scale;
+    int button_scale = h >= 180 ? 2 : 1;
+    int button_y = h - 13*button_scale;
+    int stats = button_y - 8*button_scale - 12*scale - (button_scale-scale)*5;
+    int badge = stats - 16*scale;
+    int base = badge - (wrap ? 14 : 4)*scale;
+    int left = wrap ? cx-badge_w/2 : (s.width-total)/2 + kind_w + 5*scale;
+    if (s.top < base) {
+        const char *title = !item && f->record ? word(ui,"NEW RECORD","РЕКОРД") : word(ui,"CATCH","УЛОВ");
+        const char *finish = item ? "" : f->fish.genome[4] >= FISH_COLORWAY_COUNT - 2 ? "RGB" :
+                             fish_colorway_name(f->fish.genome[4]);
+        char heading[40];
+        snprintf(heading, sizeof(heading), "%s%s%s", title, *finish ? " / " : "", finish);
+        reef(s, base);
+        if (text_width(heading,title_scale) > s.width-4 && *finish) {
+            header(s,title,top, title_scale);
+            centered(s,cx,top+3,finish,1,SAND);
+        } else header(s,heading,top,title_scale);
+        int mid = (base + top) / 2;
+        if (item) {
+            int size = min_int(s.width / 2, base - top - 8);
+            decor_draw(f->decor, s.width, s.top, s.bottom - s.top, cx - size/2,
+                       mid + size/2, size, size, now, s.pixels);
+        } else {
+            int a = max_int(top, s.top), b = min_int(base, s.bottom);
+            if (b > a) fish_draw_portrait(&f->fish, s.width, a, b-a, mid, base-top,
+                                          now, s.pixels + (a-s.top)*s.width);
         }
     }
-    centered(s, cx, base, item ? word(ui, "DECOR +1", "ДЕКОР +1") : fish_name(&f->fish), 1, SAND);
-    centered(s, cx, base + step, catch_kind(ui), 1, WHITE);
-    char line[48];
-    if (!item) {
-        int l = f->fish.genome[2], d = f->fish.genome[3];
-        int grams = l * d * d / 12;
-        const char *finish = fish_colorway_name(f->fish.genome[4]);
-        snprintf(line, sizeof(line), "%d %s%s%s", grams, word(ui,"G","Г"), *finish ? "  " : "",
-                 f->fish.genome[4] >= FISH_COLORWAY_COUNT - 2 ? "RGB" : finish);
-        centered(s, cx, base + step * 2, line, 1, MUTED);
-    }
-    char percent[20];
-    snprintf(percent, sizeof(percent), "%u.%06u", (unsigned)(f->odds / 1000000), (unsigned)(f->odds % 1000000));
-    int n = strlen(percent);
-    while (percent[n-1] == '0') --n;
-    if (percent[n-1] == '.') --n;
-    percent[n] = 0;
-    snprintf(line, sizeof(line), "%s %s%%", word(ui,"CHANCE","ШАНС"), percent);
-    centered(s, cx, base + step * 3, line, 1, SAGE);
+    if (s.bottom <= base) return;
+    rect(s, 0, base, s.width, 1, BORDER);
+    catch_text(s, wrap ? cx - kind_w/2 : (s.width-total)/2, (wrap ? badge-10*scale : badge+3*scale) + narrow, kind, scale, narrow, WHITE);
+    frame(s, left, badge, badge_w, 13*scale, rank->color);
+    catch_text(s, left+4*scale, badge+3*scale+narrow, label, scale, narrow, rank->color);
+
+    char amount[20], chance[20];
+    char sep = ui->language == FISH_RU ? ',' : '.';
+    if (item) snprintf(amount, sizeof(amount), "%s", word(ui,"DECOR +1","ДЕКОР +1"));
+    else format_mass(amount, sizeof(amount), ui, fish_mass(&f->fish));
+    unsigned pct100 = (f->odds + 5000) / 10000;
+    if (pct100 == 0) snprintf(chance, sizeof(chance), "<0%c01%%", sep);
+    else snprintf(chance, sizeof(chance), "%u%c%02u%%", pct100/100, sep, pct100%100);
+    bool condensed = narrow || text_width(amount,scale) + text_width(chance,scale) + 10*scale > s.width;
+    int space = s.width - catch_width(amount,scale,condensed) - catch_width(chance,scale,condensed);
+    int gap = min_int(13*scale, space-4);
+    int x = (space-gap)/2;
+    catch_text(s, x, stats, amount, scale, condensed, WHITE);
+    x += catch_width(amount,scale,condensed);
+    rect(s, x+(gap-scale)/2, stats, scale, 7*scale, BORDER);
+    catch_text(s, x+gap, stats, chance, scale, condensed, SAGE);
     for (int i = 0; i < 2; ++i)
-        menu_button(s, 16, 16, catch_art[i], cx + (i ? 14 : -14), h - 22, ui->cursor == i, false);
-    centered(s, cx, h - 9, ui->cursor ? word(ui,"RELEASE","ОТПУСТИТЬ") :
-             word(ui,"KEEP","ЗАБРАТЬ"), 1, ui->cursor ? WHITE : SAGE);
+        scaled_button(s, 16, 16, catch_art[i], button_scale, cx + (i ? 14 : -14)*button_scale, button_y, ui->cursor == i, false);
 }
 
 static void fishing_view(MenuSurface s, const FishUI *ui, int height, double now)
@@ -225,9 +332,17 @@ static void fishing_view(MenuSurface s, const FishUI *ui, int height, double now
     double elapsed = now - f->since;
     bool reel = f->phase == CAST_REEL, bite = f->phase == CAST_BITE;
     bool aiming = f->phase == CAST_AIM;
-    fishing_water(s, bottom, now);
+    bool night = aiming ? ui->clock.night : f->night;
+    fishing_water(s, bottom, now,f->weather,night);
     shore(s, bottom, tick);
     pier(s, dock, bottom);
+    if (aiming) {
+        static const char *const sky[][2] = {{"CALM","ШТИЛЬ"},{"RAIN","ДОЖДЬ"},{"STORM","ШТОРМ"},{"FOG","ТУМАН"}};
+        rect(s,2,2,15+text_width(sky[f->weather][ui->language],1),11,INK);
+        rect(s,5,4,6,6,SAND);
+        if (night) rect(s,7,3,5,5,INK);
+        text_at(s,14,4,sky[f->weather][ui->language],1,WHITE);
+    }
     const char *hint = word(ui,"< OK / CAST >","< OK / ЗАБРОС >");
     if (reel) {
         double t = fmin(1, elapsed / f->duration);
@@ -239,10 +354,10 @@ static void fishing_view(MenuSurface s, const FishUI *ui, int height, double now
             rect(s, 0, 4, 2, bottom - 4, danger ? RED : 0x7a48);
             rect(s, w - 2, 4, 2, bottom - 4, danger ? RED : 0x7a48);
             int sign = -f->direction;
-            hint = sign < 0 ? word(ui,"<<< PULL LEFT","<<< ВЛЕВО") : word(ui,"PULL RIGHT >>>","ВПРАВО >>>");
+            hint = sign < 0 ? word(ui,"< LEFT","< ВЛЕВО") : word(ui,"RIGHT >","ВПРАВО >");
             int dx = x + sign * 11;
             for (int j = -3; j <= 3; ++j)
-                rect(s, dx - sign * abs(j), y + j, 2, 1, SAND);
+                rect(s, dx - sign * abs(j), y + j, 2, 1, now < f->pull_until ? WHITE : SAND);
             rect(s, x - 6, y + 3, 13, 4, 0x00c5);
             rect(s, x - 4, y + 2, 9, 6, 0x00c5);
             rect(s, x + sign * 7 - 2, y + 2 + tick % 2, 4, 6, 0x00c5);
@@ -294,7 +409,8 @@ static void fishing_view(MenuSurface s, const FishUI *ui, int height, double now
             f->phase == CAST_FULL ? word(ui,"NO ROOM","НЕТ МЕСТА") :
             f->phase == CAST_SAVE_ERROR ? word(ui,"SAVE FAILED","ОШИБКА ЗАПИСИ") :
             word(ui,"RELEASED","ОТПУЩЕНО");
-        rect(s, 5, tip/2 - 7, w-10, 17, INK);
+        int box = text_width(message,1) + 14;
+        rect(s, cx-box/2, tip/2 - 7, box, 17, INK);
         centered(s, cx, tip/2 - 2, message, 1, SAND);
         hint = word(ui,"OK / AGAIN","OK / ЕЩЕ");
     }

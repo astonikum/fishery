@@ -6,14 +6,36 @@ A digital fish collection for ESP32 and ST7789 SPI displays. The Fishery macOS a
 
 Open [.build/Fishery.app](.build/Fishery.app) or build it with `./scripts/app.sh`. You need macOS 14 or later and Xcode. Use **+** to add a virtual or physical aquarium. New aquariums start empty. Firmware updates preserve existing collections.
 
-The aquarium has a sand bed, bubbles rising from the bottom, and smaller bubbles released by the fish.
+The aquarium keeps a black background. Daylight brings moving shafts of light and small reflections. Some fish rest in shifts from 21:00 to 06:00. Anglers, morays, jellyfish and Abyss Crowns stay active. Sea stars live on the bottom. Visitors from a cached friend catalog carry the owner's avatar name. They never enter your inventory or count toward your guide.
+
+The Mac supplies local time automatically when the device advertises `CAP CLOCK`. Standalone ESP32 devices use SNTP with a UTC+3 default. Before sync, the clock runs from the last saved whole hour, starting at noon on first boot. The command `CLOCK <Unix seconds> <UTC offset in minutes>` sets a session override. Use `GUIDE` to see discoveries, best catch and night mode.
+
+**Fish Guide** shows a silhouette for each undiscovered species. Browse with Left and Right. OK toggles discovered colors. Legacy v1 fish remain in Collection. Existing v2 residents unlock their species and color on upgrade. Only landed catches set weight records. Without an account the guide stays on the device. Joining an account merges discoveries and per-species maxima through the encrypted account channel. Friends never receive this page.
+
+**Breed** is the heart in the fish actions. Pick another adult with Left or Right and press OK. A free slot is required. The offspring inherits one parent's species, a parental palette, average dimensions, the first parent's fin shape and the second parent's pattern, with a 1 in 16 chance of a pattern mutation. Young start at 40% scale and reach adult size in 48 hours. Existing fish keep their size. The high bit of the variant byte marks offspring. The last three seed bytes carry the birth hour, including across portals.
+
+Fishing has calm water, rain, storms and fog. Weather updates during aiming every five minutes and stays fixed throughout a cast. Storms increase the pull. The Sun Dragon is exclusive to daytime and the Abyss Crown to night.
 
 Tap **OK** in the aquarium to open **Collection**, then use **Left** and **Right** to browse the fish in a loop. Tap **OK** again to open the selected fish's actions. Use **Left** and **Right** to highlight **Delete** or **Favorite**, then tap **OK** to apply it. Remove a fish from favorites before deleting it. Hold **OK** to go back from the actions to the carousel, then to the aquarium. Hold **OK** in the aquarium to open the main menu.
 
-- **Standard** opens with Fishing, Collection, Decor, Settings and Firmware.
-- **Dev** opens with Serial Reader, Flash Reader, Firmware, Settings, Collection, Decor and Fishing. The two readers are available on both physical and virtual Dev devices.
+- **Standard** opens with Fishing, Collection, Decor, Account, Settings, Firmware and Fish Guide.
+- **Dev** opens with Serial Reader, Flash Reader, Firmware, Settings, Account, Collection, Decor, Fish Guide and Fishing. The two readers are available on both physical and virtual Dev devices.
 
 In a vertical list, **Left** goes up and **Right** goes down. Hold **OK** to return. Every scrollable firmware view must show a scrollbar on the right for vertical scrolling or along the bottom for horizontal scrolling. Use the shared `scrollbar` helper in `Sources/FishCore/aquarium.c`. Hide the track when everything fits.
+
+**Account** starts with **New account** and **Join account**. Creating a profile gives it a random fish avatar and name, derived from a UUIDv4. To join, select **Join account** on the new device and bring the two aquarium windows together in Fishery as for a portal. On the signed-in aquarium, select the check mark with an arrow and press **OK**. The cross is selected by default. Hold **OK** to cancel. A request expires after one minute. Use **Add friend** with another signed-in aquarium the same way. Approve a login only on a trusted device. It receives the account key and can approve further logins.
+
+Choose **Account → My name** to set a public nickname of up to 12 characters. Left and Right select a row, OK enters it, then Left and Right pick a character and OK inserts it. Hold OK to leave a row or cancel editing. The bottom controls switch English and Russian, insert a space, delete one character and save. Saving an empty name restores the generated avatar name. Changes sync through the encrypted account and friend channels.
+
+Open a friend's collection and press OK to set a private alias on this device. Save an empty alias to show the friend's own name again. A Wi-Fi icon beside a friend means an authenticated message arrived directly from that friend's account over the local network within the last 30 seconds. Cached data, account relays and ESP-NOW alone do not turn it on. QEMU uses the Mac's virtual LAN. Access point isolation can hide peers even when both devices have internet access.
+
+**My fish** combines the live tank and the latest snapshots of your other devices. Select a friend below **Add friend** to browse their fish. Use the arrows to browse and hold **OK** to go back. These lists are read-only. Each physical fish remains in one local collection. Changes and transfers may take several exchanges to appear everywhere.
+
+While a portal is open, ESP-NOW carries encrypted snapshots in fragments. After separation, ESP32 boards on the same local Wi-Fi network use UDP broadcasts on port 37921. Client isolation or broadcast filtering can prevent updates. QEMU guests use an equivalent local relay in the Mac app. Pairing requires the same Mac-assisted proximity setup as the portal. There is no cloud service or standalone distance sensor.
+
+The firmware shares contacts and cached catalogs between devices on one account. A friend gets only that account's fish over a separate shared key. Catalogs use AES-GCM and per-device boot and revision numbers. Incomplete packets and outdated revisions are ignored. Each device supports six friends and ten remote tank snapshots. When the NVS partition runs low, the firmware drops the optional disk cache and keeps remote snapshots in RAM until reboot. The profile, friend keys and local inventory remain in NVS. Back up flash only to trusted storage.
+
+With the ESP-IDF environment active and the qemu profile built, run `python3 scripts/check_social.py` to test three temporary guests, including denial, login, persistence, friendship, deletion and authenticated LAN updates.
 
 **Settings** starts with English and Russian. Press **OK** to save the selected language. The remaining rows show the saved panel, offsets, SPI, GPIO, button modes, battery configuration and saved network count. These rows are read-only. Pending changes are marked until reboot.
 
@@ -23,11 +45,23 @@ In a vertical list, **Left** goes up and **Right** goes down. Hold **OK** to ret
 
 **Flash Reader** reads the Fishery snapshot from NVS on entry. Scroll through storage usage, fish previews and decoration counts. **OK** switches between this view and the FISH1 text used in the Mac editor. Reopen to refresh. The reader never writes the snapshot or displays the radio journal.
 
-**Fishing** starts on a pier. Move the target with **Left** and **Right**, then press **OK** to cast. Distance changes between casts. Watch for bubbles, then press **OK** when the float dips. An early press reels in an empty line. Tap against the pull to stay away from both edges while the reel turns automatically. Hold **OK** to release. Decorations come in without a fight.
+**Fishing** starts on a pier. Move the target with **Left** and **Right**, then press **OK** to cast. Distance changes between casts. Watch for bubbles, then press **OK** when the float dips. An early press reels in an empty line. Tap in the direction of the arrow to counter the fish while the reel turns automatically. The arrow turns white during a tug. Repeated taps refresh the tug. When the fish turns, the tug ends and taps in the old direction are ignored. Hold **OK** to release. Decorations come in without a fight.
 
-The catch card shows the encounter probability per cast, including the species and colorway for fish. Weight is a visual estimate from the dimensions. Choose **Keep** or **Release** with the arrows and confirm with **OK**. Only Keep writes to flash. A full inventory cannot overwrite an existing catch.
+The catch card shows mass in kilograms and the chance per cast for the species and finish together. The badge uses the unrounded chance. Values that would round to 0.00% appear as <0.01%. The basket keeps the catch and the red cross releases it.
 
-Fish account for 80% of casts. The anglerfish accounts for 0.32% of all casts. Across all species, Gold occurs on 0.128%, RGB Hue Cycle on 0.08% and RGB Gradient on 0.04%. Rarer combinations pull harder and take longer to reel in. Decorations account for the remaining 20%, including crystal at 0.1% of all casts.
+| Rarity | Minimum chance | Frame |
+| --- | ---: | --- |
+| Common | 0.60% | Grey |
+| Uncommon | 0.25% | Green |
+| Rare | 0.10% | Blue |
+| Special | 0.02% | Purple |
+| Legendary | 0.005% | Gold |
+| Supreme | Below 0.005% | Red |
+
+
+The catch card shows the encounter probability per cast, including the species and colorway for fish. Weight is a visual estimate from the dimensions. Choose **Keep** or **Release** with the arrows and confirm with **OK**. Only Keep adds the fish or object to inventory. Landing a fish also saves its discovery and any new weight record, even on release. A full inventory cannot overwrite an existing catch.
+
+Fish account for 80% of casts. The anglerfish has a weight of four in the species table. The moon jelly is more common at night. Across all species, Gold occurs on 0.128%, RGB Hue Cycle on 0.08% and RGB Gradient on 0.04%. Rarer combinations pull harder and take longer to reel in. Decorations account for the remaining 20%, including crystal at 0.1% of all casts.
 
 Open **Decor** from the main menu to browse twelve animated pixel art decorations with their available counts. Choose a decoration with **OK**, then use **Left** and **Right** to select one of 11 positions on the sand. Tap **OK** to place, replace, or remove the selected decoration. Hold **OK** to go back without applying the preview. Each kind can have up to 99 copies including placed items.
 
@@ -74,7 +108,11 @@ Virtual aquariums in Fishery and QEMU display 100% by default. Physical battery 
 
 ## Move fish between aquariums
 
-For two QEMU profiles, press **Play** on both and move the native SDL windows side by side. Keep the edges within 24 points and at least 24 points of vertical overlap. The portal opens automatically along the shared height. Firmware advertising `CAP PORTAL_RANGE` receives the top and bottom positions in thousandths of each screen height, so sliding one window vertically adjusts both edges without reconnecting. With current firmware on both devices, a fish approaching the shared edge crosses automatically when both aquariums are open and the receiving device has room. The two sides agree on a height within the overlap before departure. Use **Transport** to send a specific fish manually. Separating, minimizing or closing a window unlinks the pair. Existing collections are preserved. A fish already present on both sides turns back, as does a fish that cannot fit through the opening. Only one fish can occupy a seam at a time.
+For two or more QEMU profiles, press **Play** on each and move the native SDL windows side by side. Keep the edges within 24 points and at least 24 points of vertical overlap. The portal opens automatically along the shared height. Firmware advertising `CAP PORTAL_RANGE` receives the top and bottom positions in thousandths of each screen height, so sliding one window vertically adjusts both edges without reconnecting. With current firmware on both devices, a fish approaching the shared edge crosses automatically when both aquariums are open and the receiving device has room. The two sides agree on a height within the overlap before departure. Use **Transport** to send a specific fish manually. Separating, minimizing or closing a window unlinks the pair. Existing collections are preserved. Fish that cannot fit through the opening turn back. If two starter fish share a genome, the newcomer gets a distinct route seed. Repeated packets for one transfer are acknowledged once without creating extra fish.
+
+Arrange a horizontal chain with one neighbor on either side. Each middle screen advertises `CAP CHAIN` and uses two independent peer addresses and keys. The Mac app sends `RADIO_MAIN` and `RADIO_NEXT` using the same arguments as `RADIO_LINK`. The latter port uses `PORTAL_OTHER` and QEMU packets `AIR T2` and `AIR R2`. Adjacent displays can differ in size. Each device commits one crossing at a time. Automatic crossings alternate which side gets the first opportunity. Manual transport and account pairing use the primary neighbor. Update all participants before transferring new species or offspring. Older releases cannot decode those records.
+
+In a focused QEMU window, **←** and **→** move the selection. Tap **↓** for **OK** or hold it for 550 ms for **Hold**. Return and Escape still work.
 
 The Mac app receives window positions from the QEMU title bar extension. It sends `RADIO_LINK` and `RADIO_UNLINK` over serial and forwards the virtual radio packets between paired guests as `AIR TX` and `AIR RX`. Each profile has a stable simulated peer address. Firmware handles the transfer and saves both collections. You can follow the exchange in **USB & Flash**.
 
@@ -149,6 +187,8 @@ idf.py -B .build/firmware-240 -D SDKCONFIG="$PWD/.build/firmware-240/sdkconfig" 
 
 For a board that already has Fishery installed, click **Connect**, then **Read**. You can view and edit its collection in the snapshot editor. Before writing, the app checks that the original snapshot still matches the board's collection so changes from another session are preserved.
 
+Builds use ESP-IDF size optimization with assertions enabled. Profile and catalog blobs store only populated entries. The reader also accepts previous fixed-size blobs. The guide stores a color mask and maximum catch mass in four bytes per species. The device clock checkpoints hourly.
+
 The collection lives in a dedicated NVS partition named `fishery` at address `0x110000`. A regular firmware flash writes the bootloader, partition table, and application while preserving this partition. Erasing the entire chip deletes the collection. The firmware creates an empty collection when it first boots with an empty partition. It stores the snapshot as a single blob and returns `OK SAVED` after `nvs_commit`. If reading fails, the firmware reports the error and preserves the partition contents.
 
 ### Snapshot format and commands
@@ -156,7 +196,7 @@ The collection lives in a dedicated NVS partition named `fishery` at address `0x
 A snapshot starts with `FISH1` followed by zero to 32 records of 25 characters each, with no separators. Each record contains 24 lowercase hexadecimal characters and a favorite flag of `0` or `1`. The 12-byte fish code stores the version, design, length, body depth, two appearance fields, a two-byte name index, and a four-byte swim path seed. Multibyte fields are big-endian. Both versions use the same table of 1,000 names. See [names.inc](Sources/FishCore/names.inc).
 
 - For v1 fish, the appearance fields set the body and tail colors. Saved v1 fish keep their original appearance.
-- For v2 fish, the fields select one of eight palettes for the species and one of 32 variations in fin shape, tail shape, and markings. The 16 silhouettes use solid pixel art with animated fins, patterned scales, pale bellies and a glint in each eye. The palette picker also offers hand-picked Gold, Platinum, Ruby, Sapphire, and Amethyst finishes, plus RGB Hue Cycle and RGB Gradient. Metals catch a moving stepped reflection and gems have angular facets. Hue Cycle switches the whole sprite between eight five-tone palettes. RGB Gradient moves those palettes in diagonal bands along the body. Both retain the silhouette, markings and fin rays. Special finishes give off brief, occasional sparks and can be caught or selected manually. The silhouettes and palettes are in [designs.inc](Sources/FishCore/designs.inc). In the editor, use **+** to add a random fish or a six-species sampler. The dice button regenerates a selected fish's design while keeping its name, favorite status, and swim path.
+- For v2 fish, the fields select one of eight palettes for the species and one of 64 variations in fin shape, tail shape, and markings. The 24 silhouettes use solid pixel art with animated fins, patterned scales, pale bellies and a glint in each eye. The palette picker also offers hand-picked Gold, Platinum, Ruby, Sapphire, and Amethyst finishes, plus RGB Hue Cycle and RGB Gradient. Metals catch a moving stepped reflection and gems have angular facets. Hue Cycle switches the whole sprite between eight five-tone palettes. RGB Gradient moves those palettes in diagonal bands along the body. Both retain the silhouette, markings and fin rays. Special finishes give off brief, occasional sparks and can be caught or selected manually. The silhouettes and palettes are in [designs.inc](Sources/FishCore/designs.inc). In the editor, use **+** to add a random fish or a six-species sampler. The dice button regenerates a selected fish's design while keeping its name, favorite status, and swim path.
 
 The stylized design details draw on [NOAA's Atlantic cod reference](https://www.fisheries.noaa.gov/species/atlantic-cod) and [MBARI's deep-sea anglerfish reference](https://www.mbari.org/animal/deep-sea-anglerfish/).
 
@@ -189,9 +229,17 @@ The launcher reuses `.build/aquarium-qemu.flash` across runs. It updates the app
 
 ```sh
 ./scripts/check-core.sh
+cc -std=c17 -O2 -I Sources/FishCore/include scripts/bench_render.c Sources/FishCore/fish.c Sources/FishCore/aquarium.c -lm -o .build/bench-render
+.build/bench-render
+swiftc -O Sources/Fishery/SerialHistory.swift scripts/check_serial_history.swift -o .build/check-history
+.build/check-history
 QEMU_ESP32=/path/to/qemu-system-xtensa python3 ./scripts/check_qemu.py
 QEMU_ESP32=/path/to/qemu-system-xtensa python3 ./scripts/check_qemu.py 240 --dev
 QEMU_ESP32=/path/to/qemu-system-xtensa python3 ./scripts/check_portal.py
+QEMU_ESP32=/path/to/qemu-system-xtensa python3 ./scripts/check_chain.py
 ```
 
 The QEMU test creates a temporary flash image, verifies menu navigation and favorite protection, checks that invalid and stale writes are rejected, and boots from the same image to confirm that the collection and language persisted. It saves a test frame to `.build/aquarium-qemu.ppm`.
+
+
+The render benchmark prints the display size, band height, fish count and mean CPU microseconds per frame. An optional output filename collects RGB565 samples for byte comparison. The LCD task shares one prepared school across consecutive bands, retaining a direct renderer for low-memory operation. Hardware with enough free internal memory draws into a second buffer during the previous SPI transfer. Static menus skip redraws once animations finish. Serial history batches UI invalidations for up to 80 ms while command parsing, radio forwarding and input remain immediate.

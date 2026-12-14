@@ -1,4 +1,4 @@
-"""Bridge two isolated QEMU radios and verify an uncommanded, durable handoff."""
+"""Bridge two isolated QEMU radios and verify repeated durable handoffs, including identical fish."""
 from contextlib import ExitStack
 from pathlib import Path
 import os
@@ -37,7 +37,7 @@ def boot(stack, folder, events, index, profile):
     return guest
 
 
-def test():
+def test(shared=False, rounds=1):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         events = queue.Queue()
         guests = [boot(stack, Path(tmp), events, i, profile)
@@ -48,7 +48,9 @@ def test():
             guests[i].stdin.flush()
 
         initial, final, changed = {}, {}, set()
-        deadline = time.monotonic() + 65
+        completed = 0
+        dropped = False
+        deadline = time.monotonic() + 45 + rounds * 25
         kinds = []
         while time.monotonic() < deadline:
             i, line = events.get(timeout=max(1, deadline - time.monotonic()))
@@ -58,7 +60,7 @@ def test():
                 send(i, "GET")
             elif line.startswith("FISH1"):
                 if i not in initial and line == "FISH1:d2" + "0" * 31:
-                    records = "".join(f"02{j:02x}2814000000{j:02x}{i * 100 + j + 11:08x}0" for j in range(6))
+                    records = "".join(f"02{j:02x}2814000000{j:02x}{(0 if shared else i * 100) + j + 11:08x}0" for j in range(6))
                     send(i, f"PUT {line} FISH1{records}")
                     send(i, "GET")
                     continue
@@ -67,7 +69,18 @@ def test():
                 if len(changed) == 2:
                     final[i] = entries
                     if len(final) == 2:
-                        break
+                        def traits(record):
+                            # Only the high byte of the route seed may change for a twin.
+                            return record[:16] + record[18:] if shared else record
+                        assert sorted(map(traits, initial[0] + initial[1])) == sorted(map(traits, final[0] + final[1]))
+                        assert abs(len(final[0]) - len(initial[0])) == 1
+                        assert all(len({r[:24] for r in group}) == len(group) for group in final.values())
+                        print("Handoff", completed + 1, [len(initial[j]) for j in range(2)],
+                              "->", [len(final[j]) for j in range(2)], flush=True)
+                        completed += 1
+                        if completed == rounds:
+                            break
+                        initial, final, changed = final, {}, set()
                 else:
                     initial[i] = entries
                     if len(initial) == 2:
@@ -78,18 +91,24 @@ def test():
                 raw = line[7:]
                 kind = chr(int(raw[:2], 16))
                 kinds.append(kind)
-                send(1-i, "AIR RX " + raw)
+                if shared and kind == "A" and not dropped:
+                    dropped = True  # The same F must be acknowledged without adding another fish.
+                    continue
+                if shared and kind == "Q":
+                    # Simulate an account hello and a portal packet in one UART burst.
+                    send(1-i, "AIR RX 68" + "00" * 34 + "\nAIR RX " + raw)
+                else:
+                    send(1-i, "AIR RX " + raw)
             elif line == "PORTAL CHANGED":
                 changed.add(i)
                 if len(changed) == 2:
                     send(0, "GET")
                     send(1, "GET")
-        assert len(final) == 2 and set("QYFA") <= set(kinds), kinds
-        assert sorted(initial[0] + initial[1]) == sorted(final[0] + final[1])
-        assert abs(len(final[0]) - len(initial[0])) == 1
-        print("Automatic handoff passed", [len(initial[i]) for i in range(2)],
-              "->", [len(final[i]) for i in range(2)], "".join(kinds))
+        assert completed == rounds and set("QYFA") <= set(kinds), kinds
+        if shared:
+            assert dropped and kinds.count("F") > rounds
 
 
 if __name__ == "__main__":
     test()
+    test(shared=True, rounds=4)

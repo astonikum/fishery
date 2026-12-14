@@ -1,4 +1,4 @@
-// Accessory for Espressif QEMU's SDL window. Fishery forwards clicks to UART.
+// Accessory for Espressif QEMU's SDL window. Fishery forwards button and keyboard actions to UART.
 #import <AppKit/AppKit.h>
 
 // SDL pumps AppKit events on QEMU's main thread. NSButton's synchronous
@@ -7,6 +7,10 @@
 @property(nonatomic, strong) NSTimer *holdTimer;
 @property(nonatomic) BOOL trackingPress;
 @property(nonatomic) BOOL held;
+@property(nonatomic) BOOL keyboardPress;
+- (void)beginPress:(BOOL)keyboard;
+- (void)endPress;
+- (void)cancelPress;
 @end
 
 @implementation FisheryButton
@@ -14,16 +18,26 @@
     [self.holdTimer invalidate];
     self.holdTimer = nil;
     self.trackingPress = NO;
+    self.keyboardPress = NO;
     [self highlight:NO];
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    if (!self.enabled) return;
-    [self cancelPress];
+    [self beginPress:NO];
+}
+
+- (void)beginPress:(BOOL)keyboard {
+    if (!self.enabled || self.trackingPress) return;
+    self.keyboardPress = keyboard;
     self.trackingPress = YES;
     self.held = NO;
     [self highlight:YES];
-    if (self.tag != 1) return;
+    if (self.tag != 1) {
+        // Match GPIO and keyboard timing. Mouse-up only clears the highlight.
+        self.held = YES;
+        [self sendAction:self.action to:self.target];
+        return;
+    }
     self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.55 repeats:NO block:^(NSTimer *timer) {
         if (self.highlighted) {
             self.held = YES;
@@ -33,19 +47,28 @@
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (self.trackingPress && !NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds))
+    if (!self.keyboardPress && self.trackingPress && !NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds))
         [self cancelPress];
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    BOOL tap = self.trackingPress && !self.held && self.enabled &&
-               NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds);
+    if (self.keyboardPress) return;
+    if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds))
+        [self endPress];
+    else
+        [self cancelPress];
+}
+
+- (void)endPress {
+    BOOL tap = self.trackingPress && !self.held && self.enabled;
     [self cancelPress];
     if (tap) [self sendAction:self.action to:self.target];
 }
 @end
 
 @interface FisheryControls : NSTitlebarAccessoryViewController
+@property(nonatomic, weak) FisheryButton *okButton;
+@property(nonatomic, strong) id keyMonitor;
 @end
 
 @implementation FisheryControls
@@ -69,18 +92,45 @@
                                                   name:name object:window];
     }
     [controls reportWindow:note];
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
-        if (event.window != controls.view.window ||
-            (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) return event;
-        switch (event.keyCode) {
-            case 123: fprintf(stderr, "FISHERY_BUTTON LEFT\n"); break;
-            case 124: fprintf(stderr, "FISHERY_BUTTON RIGHT\n"); break;
-            case 36: fprintf(stderr, "FISHERY_BUTTON OK\n"); break;
-            case 53: fprintf(stderr, "FISHERY_BUTTON HOLD\n"); break;
-            default: return event;
-        }
+    [NSNotificationCenter.defaultCenter addObserver:controls selector:@selector(cancelInput:)
+        name:NSWindowDidResignKeyNotification object:window];
+    __weak FisheryControls *weakControls = controls;
+    controls.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp
+        handler:^NSEvent *(NSEvent *event) {
+            FisheryControls *owner = weakControls;
+            if (!owner || (event.window ?: NSApp.keyWindow) != owner.view.window) return event;
+            return [owner handleKey:event];
+        }];
+}
+
+- (NSEvent *)handleKey:(NSEvent *)event {
+    // Release even if a modifier was pressed after the arrow.
+    if (event.type == NSEventTypeKeyUp) {
+        if (event.keyCode != 125 || !self.okButton.keyboardPress) return event;
+        [self.okButton endPress];
         return nil;
-    }];
+    }
+    if (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))
+        return event;
+    switch (event.keyCode) {
+        case 123: fprintf(stderr, "FISHERY_BUTTON LEFT\n"); break;
+        case 124: fprintf(stderr, "FISHERY_BUTTON RIGHT\n"); break;
+        case 125:
+            if (!event.isARepeat) [self.okButton beginPress:YES];
+            break;
+        case 36: fprintf(stderr, "FISHERY_BUTTON OK\n"); break;
+        case 53: fprintf(stderr, "FISHERY_BUTTON HOLD\n"); break;
+        default: return event;
+    }
+    return nil;
+}
+
+- (void)cancelInput:(NSNotification *)note {
+    [self.okButton cancelPress];
+}
+
+- (void)dealloc {
+    if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
 }
 
 - (void)reportWindow:(NSNotification *)note {
@@ -100,11 +150,12 @@
     row.spacing = 6;
     row.edgeInsets = NSEdgeInsetsMake(3, 4, 3, 4);
     for (NSString *label in @[@"◀", @"OK", @"▶"]) {
-        NSButton *button = [FisheryButton buttonWithTitle:label target:self action:@selector(press:)];
+        FisheryButton *button = [FisheryButton buttonWithTitle:label target:self action:@selector(press:)];
         button.tag = row.arrangedSubviews.count;
         button.bezelStyle = NSBezelStyleRounded;
         [button.widthAnchor constraintEqualToConstant:38].active = YES;
-        if (button.tag == 1) button.toolTip = @"Hold to go back";
+        if (button.tag == 1) self.okButton = button;
+        button.toolTip = @[@"←", @"↓ / Return · Hold ↓ or press Esc to go back", @"→"][button.tag];
         [row addArrangedSubview:button];
     }
     NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 135, 34)];

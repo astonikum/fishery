@@ -393,6 +393,9 @@ struct Display: View {
         case FISH_DEVICE: "Firmware information"
         case FISH_SERIAL: "Serial Reader"
         case FISH_FLASH: "Flash Reader"
+        case FISH_SOCIAL: "Account"
+        case FISH_BOOK: "Fish guide"
+        case FISH_BREED: "Breed"
         case FISH_FISHING: "Fishing"
         default: "Aquarium display"
         }

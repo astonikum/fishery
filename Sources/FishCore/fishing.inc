@@ -28,12 +28,17 @@ static int weighted(Fishing *f, const uint16_t *weights, int count, int total)
     return count - 1;
 }
 
-static void cast(Fishing *f, double now)
+static void cast(Fishing *f, double now, bool night)
 {
     // One in five bites yields an object. Each row follows the corresponding
     // design, finish or inventory order. Odds are stored in millionths of 1%.
     static const uint16_t decor[DECOR_KINDS] = {250,245,245,75,60,260,235,215,250,10,75,80};
-    static const uint16_t species[] = {180,90,4,125,45,95,36,95,90,50,62,43,22,18,35,10};
+    uint16_t species[FISH_SPECIES] = {135,68,4,104,35,78,26,72,72,42,49,32,18,15,28,8,
+        28,21,32,18,night ? 86 : 36,61,night ? 0 : 1,night ? 1 : 0};
+    int total = 0;
+    for (int i = 0; i < FISH_SPECIES; ++i) total += species[i];
+    f->night = night;
+    f->record = false;
     static const uint16_t paint[FISH_COLORWAY_COUNT] = {
         1225,1225,1225,1225,1225,1225,1225,1225, 16,45,46,43,35,10,5
     };
@@ -46,13 +51,15 @@ static void cast(Fishing *f, double now)
         f->odds = decor[f->decor] * 10000u;
         f->difficulty = 0;
     } else {
-        int kind = weighted(f, species, sizeof(species) / sizeof(*species), 1000);
+        int kind = weighted(f, species, FISH_SPECIES, total);
         int color = weighted(f, paint, FISH_COLORWAY_COUNT, 10000);
         fish_generate_design(&f->fish, roll(f, UINT32_MAX), kind);
         f->fish.genome[4] = color;
-        f->odds = 8u * species[kind] * paint[color];
+        f->odds = (8000u * species[kind] * paint[color] + total / 2) / total;
         f->difficulty = logf(1764000.0f / f->odds) / logf(1764000.0f / 160);
     }
+    if (f->decor < 0 && f->fish.genome[1] >= FISH_LEGEND) f->difficulty = 1.12f;
+    if (f->decor < 0 && f->weather == 2) f->difficulty += 0.06f;
     f->window = 1.45 - 0.65 * f->difficulty;
     f->direction = roll(f, 2) ? 1 : -1;
     f->duration = f->decor >= 0 ? 2.3 : 5.2 + 7.8 * f->difficulty;
@@ -60,8 +67,17 @@ static void cast(Fishing *f, double now)
 
 static void change_pull(Fishing *f, double now)
 {
+    f->pull_until = f->run_start = now;
     f->turn = now + 1.45 + roll(f, 901) * 0.001 - 0.45 * f->difficulty;
     f->speed = (0.32 + f->difficulty * 0.34) * (0.93 + roll(f, 16) * 0.01);
+}
+
+// Integral of the fish's speed multiplier during a new run. This gives
+// the same displacement even when one slow frame spans the whole ramp.
+static double run_time(double age)
+{
+    const double ramp = 0.24;
+    return age < ramp ? age * age / (2 * ramp) : age - ramp / 2;
 }
 
 static void finish_cast(Fishing *f, CastPhase phase, double now)
@@ -101,6 +117,7 @@ void fish_ui_tick(FishUI *ui, double now)
 {
     if (ui->screen != FISH_FISHING) return;
     Fishing *f = &ui->fishing;
+    if (f->phase == CAST_AIM) f->weather = (ui->clock.hour + (uint32_t)(now/300)) % 4;
     if (f->phase == CAST_WAIT && now >= f->bite) f->phase = CAST_BITE;
     if (f->phase == CAST_BITE && now >= f->bite + f->window)
         finish_cast(f, CAST_MISSED, now);
@@ -109,7 +126,13 @@ void fish_ui_tick(FishUI *ui, double now)
         // Split delayed frames at direction changes, including edge crossings.
         while (f->decor < 0 && f->last < now && f->last < end) {
             double until = fmin(end, fmin(now, f->turn));
-            f->x += f->direction * f->speed * (until - f->last);
+            if (f->last < f->pull_until) {
+                until = fmin(until, f->pull_until);
+                f->x -= f->direction * 0.38 * (until - f->last);
+            } else {
+                double dt = run_time(until - f->run_start) - run_time(f->last - f->run_start);
+                f->x += f->direction * f->speed * dt;
+            }
             f->last = until;
             if (f->x <= 0.025 || f->x >= 0.975) {
                 finish_cast(f, CAST_BROKEN, now);
@@ -121,6 +144,10 @@ void fish_ui_tick(FishUI *ui, double now)
             }
         }
         if (now >= end) {
+            if (f->decor < 0) {
+                f->record = fish_mass(&f->fish) > ui->book.grams[f->fish.genome[1]];
+                fish_discover(&ui->book, &f->fish, true);
+            }
             ui->cursor = 0;
             finish_cast(f, CAST_LANDED, now);
         }
@@ -140,15 +167,16 @@ static void fishing_key(FishUI *ui, FishKey key, double now)
         int step = key == FISH_LEFT ? -1 : 1;
         if (f->phase == CAST_LANDED) ui->cursor ^= 1;
         else if (f->phase == CAST_AIM) f->x = fmax(0.1, fmin(0.9, f->x + step * 0.05));
-        else if (f->phase == CAST_REEL && f->decor < 0) {
-            f->x += step * 0.135;
-            if (f->x <= 0.025 || f->x >= 0.975) finish_cast(f, CAST_BROKEN, now);
+        else if (f->phase == CAST_REEL && f->decor < 0 && step == -f->direction) {
+            // Refresh a single tug. A batch of late taps cannot queue movement
+            // or push in the fish's new direction after a turn.
+            f->pull_until = now + 0.20;
         }
         return;
     }
     switch (f->phase) {
         case CAST_LANDED: finish_cast(f, CAST_RELEASED, now); break;
-        case CAST_AIM: cast(f, now); break;
+        case CAST_AIM: cast(f, now, ui->clock.night); break;
         case CAST_WAIT: finish_cast(f, CAST_RETRACT, now); break;
         case CAST_BITE:
             finish_cast(f, CAST_REEL, now);

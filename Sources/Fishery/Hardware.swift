@@ -137,6 +137,23 @@ struct Hardware: View {
         .frame(minHeight: 160, idealHeight: 230)
     }
 
+    private struct Output: View {
+        @ObservedObject var history: SerialHistory
+        let mode: ConsoleMode
+        let sensitive: Bool
+        let findRequest: Int
+
+        var body: some View {
+            let text = switch mode {
+            case .terminal: sensitive ? history.fullTerminalText : history.terminalText
+            case .raw: history.receivedText
+            case .hex: history.receivedHex
+            case .activity: history.log.joined(separator: "\n")
+            }
+            SerialConsoleText(text: text, findRequest: findRequest)
+        }
+    }
+
     private var console: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
@@ -155,7 +172,7 @@ struct Hardware: View {
                 Button("Find", systemImage: "magnifyingglass") { findRequest += 1 }
                     .labelStyle(.iconOnly)
                 if consoleMode != .activity {
-                    Button("Clear", systemImage: "trash") { serial.clearReceived() }
+                    Button("Clear", systemImage: "trash") { serial.history.clearReceived() }
                         .labelStyle(.iconOnly)
                 }
                 if consoleMode == .terminal {
@@ -166,13 +183,7 @@ struct Hardware: View {
                                             : "Show outgoing passwords and peer keys in this console.")
                 }
             }
-            let consoleText = switch consoleMode {
-            case .terminal: showSensitive ? serial.fullTerminalText : serial.terminalText
-            case .raw: serial.receivedText
-            case .hex: serial.receivedHex
-            case .activity: serial.log.joined(separator: "\n")
-            }
-            SerialConsoleText(text: consoleText, findRequest: findRequest)
+            Output(history: serial.history, mode: consoleMode, sensitive: showSensitive, findRequest: findRequest)
             HStack {
                 TextField("Command, e.g. HELP", text: $command)
                     .font(.system(.caption, design: .monospaced))
@@ -375,7 +386,9 @@ private struct FishEditor: View {
                     }
                     Spacer()
                     Button {
+                        let juvenile = genome[5] & 128
                         genome.replaceSubrange(0...5, with: Collection.randomFish().genome[0...5])
+                        genome[5] |= juvenile
                         duplicate = false
                     } label: {
                         Label("Randomize design", systemImage: "dice")
@@ -417,7 +430,8 @@ private struct FishEditor: View {
                                 .tag(i)
                             }
                         }
-                        Stepper("Variant \(genome[5] + 1)", value: $genome[5], in: 0...(Int(FISH_VARIANT_COUNT) - 1))
+                        Stepper("Variant \((genome[5] & 63) + 1)", value: Binding(
+                            get: { genome[5] & 63 }, set: { genome[5] = (genome[5] & 128) | $0 }), in: 0...(Int(FISH_VARIANT_COUNT) - 1))
                     }
                 }
                 HStack {

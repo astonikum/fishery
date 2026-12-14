@@ -4,9 +4,7 @@ import Foundation
 
 final class Serial: ObservableObject {
     @Published private(set) var connected = false
-    @Published private(set) var log: [String] = []
-    @Published private(set) var receivedText = ""
-    @Published private(set) var terminalText = ""
+    let history = SerialHistory()
     @Published private(set) var guestProtocolReady = false
     @Published private(set) var deviceReport: DeviceReport?
     @Published private(set) var boardConfiguration: BoardConfigurationReport?
@@ -19,12 +17,7 @@ final class Serial: ObservableObject {
         let used, free: Int
     }
 
-    private var receivedBytes = Data()
-    private var terminalBytes = Data()
-    private var fullTerminalBytes = Data()
-    var fullTerminalText: String { String(decoding: fullTerminalBytes, as: UTF8.self) }
     var supportsSnapshot: Bool { guestSend == nil || guestProtocolReady }
-    private static let receiveHistory = 256 * 1024
     @Published private(set) var info = ""
     @Published private(set) var radioAddress: String?
     @Published private(set) var snapshot: String?
@@ -86,7 +79,7 @@ final class Serial: ObservableObject {
 
     func receiveGuest(_ bytes: Data) {
         if connected { ingest(bytes) }
-        else { capture(bytes) }
+        else { history.capture(bytes) }
     }
 
     private var port: Int32 = -1
@@ -104,6 +97,18 @@ final class Serial: ObservableObject {
     private var networkEntries: [BoardWiFiNetwork] = []
     private var timer: Timer?
     weak var simulatedPeer: Serial?
+    weak var otherPeer: Serial?
+    private(set) var supportsChain = false
+    private var otherCommand: String?
+    private var otherConfirmed = false
+    private var lastOtherRange: Range<Int>?
+    var broadcastLAN: ((String) -> Void)?
+    private var supportsLAN = false
+
+    func deliverLAN(_ packet: String) {
+        guard connected, supportsLAN, !portalConfirmed else { return }
+        guestSend?("LAN RX " + packet)
+    }
     private var supportsPortalRange = false
     private var lastPortalRange: Range<Int>?
     private var portalCommand: String?
@@ -160,6 +165,7 @@ final class Serial: ObservableObject {
         connected = false
         networkTask?.cancel()
         networkTask = nil
+        supportsLAN = false
         guestProtocolReady = false
         info = ""
         radioAddress = nil
@@ -300,18 +306,30 @@ final class Serial: ObservableObject {
         }
     }
 
-    func updatePortal(_ command: String?, range: Range<Int>? = nil) {
+    func updatePortal(_ command: String?, range: Range<Int>? = nil, other: String? = nil, otherRange: Range<Int>? = nil) {
         guard virtual == nil, connected else { return }
-        if command != portalCommand {
+        if command != portalCommand || other != otherCommand {
+            otherCommand = other
+            otherConfirmed = false
+            lastOtherRange = nil
             send("RADIO_UNLINK")
             portalCommand = command
             portalConfirmed = false
             nextPortalRequest = 0
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if let command, !portalConfirmed, now >= nextPortalRequest {
+        if let command, !portalConfirmed || (other != nil && !otherConfirmed), now >= nextPortalRequest {
             nextPortalRequest = now + 1
-            send(command)
+            if let other {
+                send(command.replacingOccurrences(of: "RADIO_LINK ", with: "RADIO_MAIN "))
+                send(other.replacingOccurrences(of: "RADIO_LINK ", with: "RADIO_NEXT "))
+            } else {
+                send(command)
+            }
+        }
+        if otherConfirmed, let otherRange, lastOtherRange != otherRange {
+            send("PORTAL_OTHER \(otherRange.lowerBound) \(otherRange.upperBound)")
+            lastOtherRange = otherRange
         }
         if !portalConfirmed {
             lastPortalRange = nil
@@ -450,18 +468,16 @@ final class Serial: ObservableObject {
         let redacted: String
         if line.hasPrefix("WIFI "), let separator = line.firstIndex(of: "|") {
             redacted = String(line[...separator]) + "[password hidden]"
-        } else if line.hasPrefix("RADIO_LINK "), let separator = line.lastIndex(of: " ") {
+        } else if ["RADIO_LINK ", "RADIO_MAIN ", "RADIO_NEXT "].contains(where: line.hasPrefix), let separator = line.lastIndex(of: " ") {
             redacted = String(line[...separator]) + "[key hidden]"
         } else {
             redacted = line
         }
-        let separator = terminalBytes.isEmpty || terminalBytes.last == 10 ? "" : "\n"
-        captureTerminal(Data((separator + "› " + redacted + "\n").utf8),
-                        complete: Data((separator + "› " + line + "\n").utf8))
+        history.recordSent(redacted, complete: line)
         append("› " + (line.hasPrefix("PUT ") ? "PUT [collection]" : redacted))
         if let virtual {
             let response = virtual(line)
-            capture(Data((response + "\n").utf8))
+            history.capture(Data((response + "\n").utf8))
             receive(response)
             return
         }
@@ -505,59 +521,36 @@ final class Serial: ObservableObject {
     }
 
     private func ingest(_ bytes: Data) {
-        capture(bytes)
-        for byte in bytes {
-            if byte == 10 {
-                if !discarding {
-                    receive(String(decoding: input, as: UTF8.self).trimmingCharacters(in: .controlCharacters))
-                }
-                input.removeAll(keepingCapacity: true)
-                discarding = false
-            } else if input.count == 4096 {
-                discarding = true
-            } else if !discarding {
-                input.append(byte)
+        history.capture(bytes)
+        var start = bytes.startIndex
+        while start < bytes.endIndex {
+            let end = bytes[start...].firstIndex(of: 10) ?? bytes.endIndex
+            if !discarding {
+                if end - start > 4096 - input.count { discarding = true }
+                else { input.append(bytes[start..<end]) }
             }
+            if end == bytes.endIndex { break }
+            if !discarding {
+                receive(String(decoding: input, as: UTF8.self).trimmingCharacters(in: .controlCharacters))
+            }
+            input.removeAll(keepingCapacity: true)
+            discarding = false
+            start = end + 1
         }
-    }
-
-    var receivedHex: String {
-        stride(from: 0, to: receivedBytes.count, by: 16).map { offset in
-            receivedBytes.dropFirst(offset).prefix(16).map { String(format: "%02X", $0) }.joined(separator: " ")
-        }.joined(separator: "\n")
-    }
-
-    func clearReceived() {
-        receivedBytes.removeAll(keepingCapacity: true)
-        terminalBytes.removeAll(keepingCapacity: true)
-        fullTerminalBytes.removeAll(keepingCapacity: true)
-        receivedText = ""
-        terminalText = ""
-    }
-
-    private func capture(_ bytes: Data) {
-        receivedBytes.append(bytes)
-        let excess = receivedBytes.count - Self.receiveHistory
-        if excess > 0 { receivedBytes.removeFirst(excess) }
-        receivedText = String(decoding: receivedBytes, as: UTF8.self)
-        captureTerminal(bytes, complete: bytes)
-    }
-
-    private func captureTerminal(_ bytes: Data, complete: Data) {
-        terminalBytes.append(bytes)
-        fullTerminalBytes.append(complete)
-        if terminalBytes.count > Self.receiveHistory {
-            terminalBytes.removeFirst(terminalBytes.count - Self.receiveHistory)
-        }
-        if fullTerminalBytes.count > Self.receiveHistory {
-            fullTerminalBytes.removeFirst(fullTerminalBytes.count - Self.receiveHistory)
-        }
-        terminalText = String(decoding: terminalBytes, as: UTF8.self)
     }
 
     private func receive(_ line: String) {
         guard !line.isEmpty else { return }
-        let decoded = Collection.decode(line)
+        if guestSend != nil, line == "CAP SOCIAL_LAN" { supportsLAN = true }
+        if guestSend != nil, line.hasPrefix("LAN TX ") {
+            let packet = line.dropFirst(7)
+            if supportsLAN, packet.utf8.count <= 1024, packet.utf8.count.isMultiple(of: 2),
+               packet.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+                broadcastLAN?(String(packet))
+            }
+            return
+        }
+        let decoded = line.hasPrefix("FISH1") ? Collection.decode(line) : nil
         if line.hasPrefix("WIFI SAVED ") {
             let publicFields = line.split(separator: " ").prefix(4).joined(separator: " ")
             append("‹ " + publicFields + " [password hidden]")
@@ -575,6 +568,10 @@ final class Serial: ObservableObject {
             }
         }
         if line == "CAP HOST_NETWORK" { monitorGuestNetwork() }
+        if line == "CAP CHAIN" { supportsChain = true }
+        if line == "CAP CLOCK" {
+            send("CLOCK \(Int(Date().timeIntervalSince1970)) \(TimeZone.current.secondsFromGMT()/60)")
+        }
         if line == "CAP PORTAL_RANGE" { supportsPortalRange = true }
         if line.hasPrefix("RADIO ") {
             let address = String(line.dropFirst(6))
@@ -584,20 +581,29 @@ final class Serial: ObservableObject {
         }
         // QEMU's simulated radio emits a 35-byte RadioPacket. The firmware
         // handles persistence, acknowledgments, duplicate detection and retries.
-        if guestSend != nil, portalConfirmed, line.hasPrefix("AIR TX "),
-           let peer = simulatedPeer, peer.simulatedPeer === self, peer.portalConfirmed {
+        let second = line.hasPrefix("AIR T2 ")
+        if guestSend != nil, portalConfirmed, second ? otherConfirmed : line.hasPrefix("AIR TX "),
+           let peer = second ? otherPeer : simulatedPeer, peer.portalConfirmed,
+           peer.simulatedPeer === self || (peer.otherPeer === self && peer.otherConfirmed) {
             let packet = line.dropFirst(7)
             if packet.utf8.count == 70, packet.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
-                peer.send("AIR RX " + packet)
+                peer.send((peer.otherPeer === self ? "AIR R2 " : "AIR RX ") + packet)
             }
         }
+        if line == "PORTAL PAIRED" { otherConfirmed = true }
         if line == "PORTAL LINKED" { portalConfirmed = true }
         if line == "PORTAL CLOSED" || line.hasPrefix("PORTAL ERROR") {
             portalConfirmed = false
+            otherConfirmed = false
+            lastOtherRange = nil
             lastPortalRange = nil
         }
         if line == "PORTAL CHANGED" || (guestSend != nil && line == "FLASH CHANGED") { portalSnapshotNeeded = true }
         if line == "READY FISHERY/1" {
+            supportsLAN = false
+            supportsChain = false
+            otherCommand = nil
+            otherConfirmed = false
             networkTask?.cancel()
             networkTask = nil
             boardConfiguration = nil
@@ -650,7 +656,6 @@ final class Serial: ObservableObject {
     }
 
     func append(_ line: String) {
-        log.append(line)
-        if log.count > 240 { log.removeFirst(log.count - 240) }
+        history.append(line)
     }
 }
