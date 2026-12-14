@@ -91,6 +91,43 @@ static void social_prompt(MenuSurface s, const FishUI *ui, int h, double now)
                       h - 12 * scale, a->yes == (i == 0), false);
 }
 
+static void search_view(MenuSurface s, const FishUI *ui, int h, double now)
+{
+    const FishSearch *q = &ui->social->search;
+    int cx = s.width/2, bottom = h - (q->review ? 56 : 33);
+    reef(s,bottom);
+    header(s,word(ui,"WI-FI SEARCH","ПОИСК WI-FI"),12,1);
+    if (!q->available || !q->count) {
+        wifi_icon(s,cx-9,h/2-14,2,q->available ? SAGE : MUTED);
+        centered(s,cx,h/2+5,q->available ? word(ui,"SEARCHING...","ИЩЕМ ДРУЗЕЙ...") :
+            word(ui,"LAN UNAVAILABLE","СЕТЬ НЕДОСТУПНА"),1,WHITE);
+        centered(s,cx,h-26,q->available ? word(ui,"OPEN SEARCH ON","ОТКРОЙТЕ ПОИСК") :
+            word(ui,"CHECK WI-FI","ПРОВЕРЬТЕ WI-FI"),1,MUTED);
+        centered(s,cx,h-15,q->available ? word(ui,"BOTH TANKS","НА ОБОИХ ЭКРАНАХ") :
+            word(ui,"CLOSE PORTAL","ЗАКРОЙТЕ ПОРТАЛ"),1,MUTED);
+        return;
+    }
+    const Fish *avatar = &q->avatar[q->index];
+    int mid=(bottom+12)/2;
+    fish_draw_sprite(avatar,s.width,s.top,s.bottom-s.top,cx,mid,min_int(145,(bottom-14)*100/56),now,s.pixels);
+    centered(s,cx,bottom+3,q->nick[q->index][0] ? q->nick[q->index] : fish_name(avatar),1,WHITE);
+    if (q->review) {
+        char code[12];
+        snprintf(code,sizeof(code),"%06d",q->code);
+        centered(s,cx,bottom+14,code,2,SAND);
+        centered(s,cx,h-23,q->confirmed ? word(ui,"WAITING...","ОЖИДАНИЕ...") :
+                 word(ui,"CODES MATCH? OK","КОДЫ СОВПАЛИ? ОК"),1,SAGE);
+    } else {
+        if (q->count>1) {
+            chevron(s,6,mid,1,3);
+            chevron(s,s.width-6,mid,-1,3);
+        }
+        centered(s,cx,h-19,word(ui,"OK / COMPARE CODE","ОК / СВЕРИТЬ КОД"),1,SAGE);
+        scrollbar(s,h,false,q->index,q->count,1);
+    }
+    centered(s,cx,h-10,word(ui,"HOLD / EXIT","УДЕРЖ. / ВЫХОД"),1,MUTED);
+}
+
 static void social_view(MenuSurface s, const FishUI *ui, const Tank *tank, int h, double now)
 {
     const FishSocial *a = ui->social;
@@ -101,6 +138,7 @@ static void social_view(MenuSurface s, const FishUI *ui, const Tank *tank, int h
         social_prompt(s, ui, h, now);
         return;
     }
+    if (a && a->search.active) { search_view(s,ui,h,now); return; }
     if (a && ui->editor.active) {
         keyboard_view(s,ui,h);
         return;
@@ -132,7 +170,7 @@ static void social_view(MenuSurface s, const FishUI *ui, const Tank *tank, int h
             }
         }
     } else {
-        int n = a->friends + 2 + a->active, step = h >= 180 ? 17 : 12;
+        int n = a->friends + 2 + 2*a->active, step = h >= 180 ? 17 : 12;
         int rows = min_int(n, max_int(2, (h - 55) / step));
         int first = max_int(0, min_int(ui->cursor - rows / 2, n - rows));
         bottom = h - 13 - rows * step;
@@ -143,11 +181,12 @@ static void social_view(MenuSurface s, const FishUI *ui, const Tank *tank, int h
             int y = bottom + (i - first) * step;
             const char *label = !a->active ? (i ? word(ui, "JOIN ACCOUNT", "ВОЙТИ") : word(ui, "NEW ACCOUNT", "СОЗДАТЬ")) :
                 i == 0 ? word(ui, "MY FISH", "МОИ РЫБЫ") : i == 1 ? word(ui, "ADD FRIEND", "ДОБАВИТЬ ДРУГА") :
+                i==n-2 ? word(ui,"WI-FI SEARCH","ПОИСК WI-FI") :
                 i==n-1 ? word(ui,"MY NAME","МОЕ ИМЯ") : profile_name(a,i-1);
             bool selected = i == ui->cursor;
             if (selected) list_focus(s,y,step);
-            text_at(s, 5, y + (step - 7) / 2, label, 1, selected || (i>=2 && i<n-1) ? WHITE : MUTED);
-            if (i>=2 && i<n-1 && a->nearby[i-1])
+            text_at(s, 5, y + (step - 7) / 2, label, 1, selected || (i>=2 && i<n-2) ? WHITE : MUTED);
+            if ((a->active && i==n-2) || (i>=2 && i<n-2 && a->nearby[i-1]))
                 wifi_icon(s,s.width-18,y+(step-6)/2,1,SAGE);
         }
         scrollbar(s, h, true, first, n, rows);
@@ -155,6 +194,7 @@ static void social_view(MenuSurface s, const FishUI *ui, const Tank *tank, int h
         if (a->status == SOCIAL_ERROR) status = word(ui, "SAVE ERROR", "ОШИБКА ЗАПИСИ");
         if (a->status == SOCIAL_DENIED) status = word(ui, "DECLINED", "ОТКЛОНЕНО");
         if (a->status == SOCIAL_FULL) status = word(ui, "LIST FULL", "СПИСОК ПОЛОН");
+        if (a->status == SOCIAL_ADDED) status = word(ui,"FRIEND ADDED","ДРУГ ДОБАВЛЕН");
         if (a->status == SOCIAL_TIMEOUT) status = word(ui, "TIMEOUT", "НЕТ ОТВЕТА");
         centered(s, cx, h - 10, status, 1, SAGE);
     }

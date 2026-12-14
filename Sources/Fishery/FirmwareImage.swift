@@ -9,7 +9,7 @@ struct FirmwareError: LocalizedError {
 struct FirmwareImage {
     static let buildRoot = Bundle.main.bundleURL.deletingLastPathComponent()
     static let projectRepository = "https://github.com/Astonikum/fishery"
-    static let builtInVersion = "0.8.0"
+    static let builtInVersion = "0.9.0"
     static let maxBytes = 16 * 1024 * 1024
     let name: String
     let data: Data

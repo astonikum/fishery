@@ -211,6 +211,12 @@ final class Workspace: ObservableObject {
     private var connections: [UUID: Serial] = [:]
     private var guestFrames: [UUID: CGRect] = [:]
     private var guests: [UUID: GuestFirmware] = [:]
+    @MainActor private lazy var aquariumLAN = AquariumLAN { [weak self] packet in
+        guard let self else { return }
+        for receiver in self.guests.values where receiver.running {
+            receiver.serial.deliverLAN(packet)
+        }
+    }
     @Published private(set) var menus: [UUID: FishUI] = [:]
     let startedAt = ProcessInfo.processInfo.systemUptime
     private let folder: URL
@@ -449,6 +455,7 @@ final class Workspace: ObservableObject {
             guest.onWindowChange = { [weak self] frame in self?.guestFrames[id] = frame }
             guest.serial.broadcastLAN = { [weak self] packet in
                 guard let self else { return }
+                self.aquariumLAN.broadcast(packet)
                 for (other, receiver) in self.guests where other != id && receiver.running {
                     receiver.serial.deliverLAN(packet)
                 }

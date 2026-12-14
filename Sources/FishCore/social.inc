@@ -109,6 +109,14 @@ static FishUIChange social_key(FishUI *ui, const Tank *tank, FishKey key, double
         if (key == FISH_HOLD) enter(ui, FISH_HOME, now);
         return FISH_UI_NAVIGATION;
     }
+    if (a->search.active) {
+        FishSearch *s = &a->search;
+        if (key == FISH_HOLD) return FISH_UI_END_SEARCH;
+        if (s->confirmed || !s->count || !s->available) return FISH_UI_NAVIGATION;
+        if (key == FISH_OK) return s->review ? FISH_UI_CONFIRM_PEER : FISH_UI_SELECT_PEER;
+        if (!s->review) move(ui,&s->index,s->count,key == FISH_LEFT ? -1 : 1,now);
+        return FISH_UI_NAVIGATION;
+    }
     if (a->waiting) return key == FISH_HOLD ? FISH_UI_CANCEL : FISH_UI_NAVIGATION;
     a->status = SOCIAL_READY;
     if (ui->editor.active) return keyboard_key(ui,key);
@@ -119,10 +127,11 @@ static FishUIChange social_key(FishUI *ui, const Tank *tank, FishKey key, double
         else if (key != FISH_OK)
             move(ui, &ui->social_index, social_fish(a, tank, ui->social_owner, 0, NULL), step, now);
     } else if (key == FISH_HOLD) enter(ui, FISH_HOME, now);
-    else if (key != FISH_OK) move(ui, &ui->cursor, 2 + a->friends + a->active, step, now);
+    else if (key != FISH_OK) move(ui, &ui->cursor, 2 + a->friends + 2*a->active, step, now);
     else if (!a->active) return ui->cursor ? FISH_UI_JOIN : FISH_UI_CREATE;
     else if (ui->cursor == 1) return FISH_UI_INVITE;
-    else if (ui->cursor == a->friends + 2) edit_name(ui,0);
+    else if (ui->cursor == a->friends + 2) return FISH_UI_SEARCH;
+    else if (ui->cursor == a->friends + 3) edit_name(ui,0);
     else {
         ui->social_owner = ui->cursor ? ui->cursor - 1 : 0;
         ui->social_index = 0;

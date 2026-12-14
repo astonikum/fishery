@@ -276,8 +276,11 @@ static bool social_gcm(bool encrypt, const uint8_t *key, const uint8_t *iv, size
     return !err;
 }
 
+#include "discovery.inc"
+
 void social_action(FishUIChange action)
 {
+    if (action >= FISH_UI_SEARCH) { search_action(action); return; }
     if (action == FISH_UI_CREATE) {
         if (!view.active) login(new_secret);
     } else if (action == FISH_UI_JOIN || action == FISH_UI_INVITE) {
@@ -328,7 +331,7 @@ void social_receive(const RadioPacket *p, bool can_prompt)
     if (p->kind == 'x' && !memcmp(pending.id, p->id, 8)) view.prompt = false;
     if ((p->kind == 'j' || p->kind == 'i') && view.active && !view.waiting) {
         if (answer.kind && !memcmp(answer.id, p->id, 8)) { radio_send(&answer); return; }
-        if (!can_prompt || view.prompt) return;
+        if (!can_prompt || view.prompt || view.search.active) return;
         view.invite = p->kind == 'i';
         if (view.invite && !memcmp(p->record, profile.contacts[0].id, 16)) {
             answer = *p;
@@ -514,24 +517,28 @@ static int route;
 void social_lan_receive(const uint8_t *bytes, size_t size)
 {
     if (!view.active || linked || size > sizeof(incoming)) return;
+    if (search_receive(bytes,size)) return;
     memcpy(&incoming, bytes, size);
     unpack(&incoming, size, true);
 }
 
 static void lan_poll(int64_t now, const Tank *tank)
 {
-    if (linked || now < next_sync) return;
-    int len = pack(tank, route);
+    if (linked) return;
+    bool discovery = (view.search.active || search.repeat_until) && now >= search.next;
+    if (!discovery && now < next_sync) return;
+    int len = discovery ? (int)sizeof(search.tx) : pack(tank, route);
     if (len) {
         static char line[8 + 2 * sizeof(Message)] = "LAN TX ";
         const char *hex = "0123456789abcdef";
-        const uint8_t *data = (const uint8_t *)&outgoing;
+        const uint8_t *data = discovery ? (const uint8_t *)&search.tx : (const uint8_t *)&outgoing;
         for (int i = 0; i < len; ++i) {
             line[7 + i * 2] = hex[data[i] >> 4];
             line[8 + i * 2] = hex[data[i] & 15];
         }
         line[7 + 2 * len] = 0;
         puts(line);
+        if (discovery) { search.next=now+800000; return; }
     }
     route = (route + 1) % (1 + view.friends);
     next_sync = now + 1500000;
@@ -565,7 +572,11 @@ static void lan_poll(int64_t now, const Tank *tank)
     for (int i = 0; i < 3; i++) {
         int n = recv(fd, &incoming, sizeof(incoming), MSG_DONTWAIT);
         if (n <= 0) break;
-        unpack(&incoming, n, true);
+        if (!search_receive((const uint8_t *)&incoming,n)) unpack(&incoming, n, true);
+    }
+    if ((view.search.active || search.repeat_until) && now >= search.next) {
+        sendto(fd,&search.tx,sizeof(search.tx),0,(const struct sockaddr *)&broadcast,sizeof(broadcast));
+        search.next=now+800000;
     }
     if (now < next_sync) return;
     int len = pack(tank, route);
@@ -597,6 +608,11 @@ void social_poll(int64_t now, const Tank *tank)
         memset(pages, 0, sizeof(pages));
         page = next_sync = 0;
     }
+    search_poll(now);
+    view.search.available = !linked;
+#ifndef FISH_QEMU
+    view.search.available &= update_lan_available();
+#endif
     lan_poll(now, tank);
     for (int i=1;i<=view.friends;++i)
         view.nearby[i] = now < visible_until[i];

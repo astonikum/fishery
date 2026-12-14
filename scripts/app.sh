@@ -14,11 +14,14 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>Fishery</string>
   <key>CFBundleIdentifier</key><string>local.fishery.manager</string>
+  <key>CFBundleIconFile</key><string>Fishery</string>
+  <key>CFBundleIconName</key><string>Fishery</string>
   <key>CFBundleName</key><string>Fishery</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.8.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.9.0</string>
+  <key>CFBundleVersion</key><string>900</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Find nearby Fishery aquariums and sync friends on your local network.</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -26,6 +29,7 @@ PLIST
 if tool="$(command -v esptool)"; then
     /usr/libexec/PlistBuddy -c "Add :FisheryEsptool string $tool" "$app/Contents/Info.plist"
 fi
+bash scripts/macos/icon.sh "$app/Contents/Resources"
 bash scripts/macos/qemu-controls.sh "$app/Contents/MacOS"
 for profile in qemu qemu-dev qemu-135 qemu-135-dev qemu-172 qemu-172-dev; do
     source_dir=".build/firmware-$profile"

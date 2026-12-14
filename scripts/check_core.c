@@ -436,7 +436,21 @@ static void check_social(void)
     assert(ui.social_index == 1);
     social.visitor = social.avatar[1];
     social.nearby[1] = true;
-    for (int state = 0; state < 6; state++) {
+    ui.alternate = false;
+    ui.cursor = social.friends+2;
+    assert(fish_ui_key(&ui,&tank,FISH_OK,2)==FISH_UI_SEARCH);
+    social.search = (FishSearch){.active=true,.available=true,.count=2};
+    fish_ui_key(&ui,&tank,FISH_RIGHT,2);
+    assert(social.search.index==1 && fish_ui_key(&ui,&tank,FISH_OK,2)==FISH_UI_SELECT_PEER);
+    social.search.review = true;
+    assert(fish_ui_key(&ui,&tank,FISH_OK,2)==FISH_UI_CONFIRM_PEER);
+    assert(fish_ui_key(&ui,&tank,FISH_HOLD,2)==FISH_UI_END_SEARCH);
+    social.search.avatar[1]=social.avatar[1];
+    for (int state = 0; state < 10; state++) {
+        social.search.active = state>=6;
+        social.search.count = state==6 ? 0 : 2;
+        social.search.review = state>=8;
+        social.search.confirmed = state==9;
         ui.editor.active = state == 5;
         ui.alternate = state == 0;
         social.prompt = state == 2 || state == 4;
@@ -501,10 +515,10 @@ static void check_readers(void)
             if (n == 2) for (int i = 0; i < 80; ++i) fish_ui_key(&ui, &tank, FISH_RIGHT, 3);
             for (int panel = 0; panel < 3; ++panel) {
                 FishPanel f = fish_panel(panel);
-                fish_ui_render(&ui, &tank, f.width, f.height, 0, f.height, 4, 4, 100, "0.8.0-dev", full);
+                fish_ui_render(&ui, &tank, f.width, f.height, 0, f.height, 4, 4, 100, "0.9.0-dev", full);
                 for (int y = 0; y < f.height; y += 17)
                     fish_ui_render(&ui, &tank, f.width, f.height, y, f.height - y < 17 ? f.height - y : 17,
-                                   4, 4, 100, "0.8.0-dev", stripes + y * f.width);
+                                   4, 4, 100, "0.9.0-dev", stripes + y * f.width);
                 assert(!memcmp(full, stripes, f.width * f.height * sizeof(*full)));
             }
         }

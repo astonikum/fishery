@@ -83,7 +83,7 @@ def boot(folder, flash, phase, previous=None, previous_uuid=None, saved_packets=
                         assert f"FISH={index} " in state, state
 
                 device = request("DEVICE", "DEVICE ")
-                version = "0.8.0-dev" if dev else "0.8.0"
+                version = "0.9.0-dev" if dev else "0.9.0"
                 match = re.fullmatch("DEVICE FW=" + re.escape(version) + r" UUID=([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) USED=(\d+) FREE=(\d+)", device)
                 assert match, device
                 uuid, used, free = match.groups()

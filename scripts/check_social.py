@@ -1,5 +1,6 @@
 """Run three independent ESP32 guests, bridging AIR and encrypted LAN packets."""
 import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -77,8 +78,64 @@ def exchange(a, b, expected_a, expected_b):
     raise AssertionError((sa, sb))
 
 
+def wifi_exchange(a, b, expected_a, expected_b):
+    end = time.monotonic() + 55
+    while time.monotonic() < end:
+        for src, dst in [(a, b), (b, a)]:
+            packets, src.lan = src.lan, []
+            for p in packets:
+                dst.job.stdin.write(("LAN RX " + p + "\n").encode())
+        sa, sb = a.state(), b.state()
+        if expected_a in sa and expected_b in sb:
+            return sa, sb
+        time.sleep(.1)
+    raise AssertionError((sa, sb))
+
+
+def check_wifi(paths):
+    a, b = map(Guest, paths[:2])
+    for g in (a,b):
+        g.menu()
+        g.keys("OK","LEFT","LEFT","OK")
+        assert "SEARCH=1" in g.state(),g.state()
+    wifi_exchange(a,b,"FOUND=1","FOUND=1")
+    a.keys("HOLD")
+    assert "SEARCH=0" in a.state()
+    a.keys("OK")
+    # Wait until the other device has received the fresh public key.
+    a.lan.clear()
+    a.job.stdin.flush()
+    end = time.monotonic()+35
+    while not any(p.startswith("46535731") for p in a.lan):
+        assert time.monotonic()<end
+        a.state()
+        time.sleep(.1)
+    wifi_exchange(a,b,"FOUND=1","FOUND=1")
+    for g in (a,b):
+        g.keys("OK")
+    sa,sb=a.state(),b.state()
+    assert "SEARCH=1" in sa and "SEARCH=1" in sb and sa.split("CODE=")[1]==sb.split("CODE=")[1],(sa,sb)
+    a.keys("OK")
+    wifi_exchange(a,b,"FRIENDS=0","FRIENDS=0")
+    b.keys("OK")
+    wifi_exchange(a,b,"FRIENDS=1","FRIENDS=1")
+    for g in (a,b):
+        assert "LAN=1" in g.cmd("NICK 1","NICK")
+        g.stop()
+    a,b=map(Guest,paths[:2])
+    assert "FRIENDS=1" in a.state() and "FRIENDS=1" in b.state()
+    end = time.monotonic()+45
+    while "LAN=1" not in a.cmd("NICK 1","NICK"):
+        assert time.monotonic() < end
+        wifi_exchange(a,b,"FRIENDS=1","FRIENDS=1")
+    print("Wi-Fi discovery, cancellation, mutual confirmation, reboot and encrypted sync passed")
+
+
 with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
     paths = [Path(folder) / str(i) for i in range(3)]
+    if "--wifi" in sys.argv:
+        check_wifi(paths)
+        sys.exit(0)
     a, b, c = map(Guest, paths)
     empty = a.cmd("GET", "FISH1")
     fixture = "FISH1" + "".join(f"02{i:02x}2814000000{i:02x}{i + 11:08x}0" for i in range(6))

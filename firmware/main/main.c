@@ -1288,15 +1288,15 @@ static void command(char *line)
         return;
     }
     if (!strcmp(line, "SOCIAL") && ui.social) {
-        char status[96];
+        char status[144];
         int own = tank.count, friends = 0;
         for (int i = 0; i < SOCIAL_DEVICES; i++) {
             FishCatalog *c = &ui.social->catalogs[i];
             if (c->owner) friends += c->count;
             else own += c->count;
         }
-        snprintf(status, sizeof(status), "SOCIAL ACTIVE=%d WAIT=%d PROMPT=%d FRIENDS=%d OWN=%d OTHER=%d",
-                 ui.social->active, ui.social->waiting, ui.social->prompt, ui.social->friends, own, friends);
+        snprintf(status, sizeof(status), "SOCIAL ACTIVE=%d WAIT=%d PROMPT=%d FRIENDS=%d OWN=%d OTHER=%d SEARCH=%d FOUND=%d CODE=%06d",
+                 ui.social->active, ui.social->waiting, ui.social->prompt, ui.social->friends, own, friends, ui.social->search.active, ui.social->search.count, ui.social->search.code);
         reply(status);
         return;
     }
